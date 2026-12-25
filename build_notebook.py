@@ -357,6 +357,7 @@ def run_vocal_transcription_pipeline(
     lyrics_text: str = "",
     whisper_size: str = "small",
     filter_outside_lyrics: bool = True,
+    one_note_per_lyric: bool = False,
     do_separate: bool = True,
     do_karaoke: bool = True,
     do_dereverb: bool = True,
@@ -455,6 +456,7 @@ def run_vocal_transcription_pipeline(
         manual_bpm=float(manual_bpm),
         time_signature=str(time_signature),
         filter_outside_lyrics=bool(filter_outside_lyrics),
+        one_note_per_lyric=bool(one_note_per_lyric),
     )
 
     notes_raw, meta = f0_to_notes(f0_hz, vocal_16k, sr16, cfg, lyric_tokens=lyric_tokens or None)
@@ -493,15 +495,24 @@ def run_vocal_transcription_pipeline(
         notes_quant, bpm=bpm, key_tonic=meta["key_tonic"], key_mode=meta["key_mode"], beats_per_bar=beats_per_bar
     )
 
-    lyric_extra = f"（並依歌詞濾掉 `{meta['notes_filtered_outside_lyrics']}` 個非歌詞區雜音／喊叫）" if lyric_tokens else ""
+    if meta.get("one_note_per_lyric_active"):
+        mode_desc = f"一字一音模式（略過 `{meta['skipped_unvoiced_lyrics']}` 個無音高／氣音字）"
+    elif one_note_per_lyric and not lyric_tokens:
+        mode_desc = "標準模式（⚠️ 已勾選一字一音但未貼上歌詞，請貼上中文歌詞以啟用）"
+    elif lyric_tokens:
+        mode_desc = f"標準歌詞輔助模式（濾掉 `{meta['notes_filtered_outside_lyrics']}` 個非歌詞區雜音／喊叫）"
+    else:
+        mode_desc = "標準模式（無歌詞）"
+
     summary = (
         f"### ✅ 採譜完成摘要\\n"
+        f"- **採譜模式**：{mode_desc}\\n"
         f"- **偵測調性**：`{meta['key_name']}`（信心度 {meta['key_confidence']:.2f}）\\n"
         f"- **偵測曲速**：`{bpm:.1f} BPM`（拍號 `{time_signature}`）\\n"
         f"- **調音偏移校正**：`{meta['tuning_offset_cents']:+.1f} cents`（估算 A4 ≈ `{meta['estimated_a4_hz']} Hz`）\\n"
-        f"- **共擷取音符**：`{len(notes_raw)}` 個（量化後 `{len(notes_quant)}` 個）{lyric_extra}\\n"
+        f"- **共擷取音符**：`{len(notes_raw)}` 個（量化後 `{len(notes_quant)}` 個）\\n"
         f"- **歌詞對齊狀態**：{lyric_status}\\n\\n"
-        f"> 💡 **驗收小技巧**：先聽 **「① 原主唱＋採譜旋律疊加對照」**；若喊叫段仍冒出亂音，把「喊叫／噪音過濾門檻」拉高到 `0.02~0.05` 再按一次（同一首歌已快取分離結果，重跑只需 2～3 秒）！"
+        f"> 💡 **驗收小技巧**：先聽 **「① 原主唱＋採譜旋律疊加對照」**；可以自由切換「一字一音模式」或調整門檻再按一次（同一首歌已快取分離與歌詞對齊，重跑只需 2～3 秒）！"
     )
 
     if progress:
@@ -519,7 +530,7 @@ def run_vocal_transcription_pipeline(
         xml_path,
     )
 
-print("✅ 採譜核心引擎（含去和聲＋中文歌詞對齊）載入完成！請繼續執行步驟 3 啟動網頁介面。")
+print("✅ 採譜核心引擎（含去和聲＋中文歌詞對齊＋一字一音模式）載入完成！請繼續執行步驟 3 啟動網頁介面。")
 """
     )
 
@@ -533,6 +544,7 @@ def ui_transcribe(
     lyrics_text,
     whisper_size,
     filter_outside_lyrics,
+    one_note_per_lyric,
     do_separate,
     do_karaoke,
     do_dereverb,
@@ -556,6 +568,7 @@ def ui_transcribe(
         lyrics_text=lyrics_text,
         whisper_size=whisper_size,
         filter_outside_lyrics=filter_outside_lyrics,
+        one_note_per_lyric=one_note_per_lyric,
         do_separate=do_separate,
         do_karaoke=do_karaoke,
         do_dereverb=do_dereverb,
@@ -587,7 +600,7 @@ with gr.Blocks(**_blocks_kwargs) as demo:
     gr.Markdown(
         \"\"\"
         # 🎤 高精度中文人聲主旋律採譜工具
-        **BS-RoFormer 人聲分離 ＋ Karaoke 去和聲（只留主唱）＋ De-Reverb 去殘響 ＋ TorchFCPE ＋ 中文歌詞對齊**
+        **BS-RoFormer 人聲分離 ＋ Karaoke 去和聲（只留主唱）＋ De-Reverb 去殘響 ＋ TorchFCPE ＋ 中文歌詞對齊（支援一字一音）**
         \"\"\"
     )
 
@@ -600,11 +613,15 @@ with gr.Blocks(**_blocks_kwargs) as demo:
             do_karaoke = gr.Checkbox(value=True, label="去除和聲與背景喊叫，只留主唱（Karaoke 模型｜強烈建議開啟）")
             do_dereverb = gr.Checkbox(value=True, label="去除殘響／回音（De-Reverb）— 讓收尾音更俐落")
 
-            gr.Markdown("### 3. 中文歌詞輔助（選填：強化同音切分、濾掉喊叫雜音、自動寫進五線譜）")
+            gr.Markdown("### 3. 中文歌詞輔助（選填：一字一音、強化同音切分、濾掉喊叫雜音、帶歌詞五線譜）")
             lyrics_in = gr.Textbox(
                 label="貼上中文歌詞（留空代表不使用；支援一般文字或 LRC 歌詞，會自動去除標點與時間標記）",
                 placeholder="例如：\\n一閃一閃亮晶晶\\n滿天都是小星星\\n...",
                 lines=6,
+            )
+            one_note_per_lyric = gr.Checkbox(
+                value=False,
+                label="🎯 一字一音模式（嚴格 1 個中文字只對 1 顆主音，大幅減少碎音｜需貼歌詞，建議搭 medium 模型）",
             )
             with gr.Row():
                 whisper_size = gr.Dropdown(
@@ -684,6 +701,7 @@ with gr.Blocks(**_blocks_kwargs) as demo:
             lyrics_in,
             whisper_size,
             filter_outside_lyrics,
+            one_note_per_lyric,
             do_separate,
             do_karaoke,
             do_dereverb,

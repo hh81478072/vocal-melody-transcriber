@@ -165,7 +165,22 @@ def main():
         plot_pitch_and_notes(meta["cleaned_midi_curve"], notes, cfg.hop_sec, png_path)
         assert os.path.getsize(png_path) > 5000
 
-    print("\nALL TESTS (INCLUDING CHINESE LYRICS + SHOUT FILTER + MUSICXML) PASSED PERFECTLY!")
+    # Test strict One-Character-One-Note mode (including an unvoiced token that should be skipped)
+    tokens_with_unvoiced = lyric_tokens + [LyricToken(text="哈", start=4.72, end=4.88)]
+    cfg_one = TranscriptionConfig(
+        auto_tune=True,
+        one_note_per_lyric=True,
+        quantize_grid="1/16",
+    )
+    notes_one, meta_one = f0_to_notes(f0_hz, audio, sr, cfg_one, lyric_tokens=tokens_with_unvoiced)
+    assert meta_one["one_note_per_lyric_active"] is True
+    assert meta_one["skipped_unvoiced_lyrics"] == 1, f"Expected 1 skipped unvoiced token, got {meta_one['skipped_unvoiced_lyrics']}"
+    assert [n.pitch for n in notes_one] == expected_pitches, f"One-note pitch mismatch: {[n.pitch for n in notes_one]}"
+    assert [n.lyric for n in notes_one] == chars, f"One-note lyrics mismatch: {[n.lyric for n in notes_one]}"
+    print("One-Note-Per-Lyric mode pitches:", [midi_to_name(n.pitch) for n in notes_one])
+    print("One-Note-Per-Lyric mode lyrics :", [n.lyric for n in notes_one])
+
+    print("\nALL TESTS (INCLUDING ONE-NOTE-PER-LYRIC MODE + MUSICXML) PASSED PERFECTLY!")
 
 
 if __name__ == "__main__":

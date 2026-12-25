@@ -79,6 +79,7 @@ class TranscriptionConfig:
     time_signature: str = "4/4"
     filter_outside_lyrics: bool = True  # filter non-lyric shouts/bleed when lyrics are provided
     lyric_pad_sec: float = 0.25         # padding around aligned lyric spans
+    one_note_per_lyric: bool = False    # strict 1 Chinese character -> 1 single note mode
 
 
 def tokenize_chinese_lyrics(raw_text: str) -> List[str]:
@@ -441,6 +442,102 @@ def _attach_lyrics_to_notes(notes: List[NoteEvent], lyric_tokens: List[LyricToke
             note_idx = best_i + 1
 
 
+def _extract_one_note_per_lyric(
+    cleaned: np.ndarray,
+    rms_db: np.ndarray,
+    lyric_tokens: List[LyricToken],
+    config: TranscriptionConfig,
+) -> Tuple[List[NoteEvent], np.ndarray, int]:
+    """
+    Strict One-Character-One-Note mode:
+    For each aligned LyricToken, isolate the steady core vowel voiced frames
+    (trimming initial consonant scoops & tail fade-outs) and emit at most ONE
+    clean MIDI note per character. Unvoiced/shouted syllables are skipped.
+    Returns (notes, decoded_curve, skipped_count).
+    """
+    n_frames = len(cleaned)
+    hop = config.hop_sec
+    decoded = np.full(n_frames, -1, dtype=np.int32)
+    notes: List[NoteEvent] = []
+    skipped = 0
+
+    n_toks = len(lyric_tokens)
+    drift_frames = max(2, int(round(0.05 / hop)))  # ±50ms rescue for minor alignment shift
+
+    for idx_t, tok in enumerate(lyric_tokens):
+        s_f = max(0, int(round(tok.start / hop)))
+        e_f = min(n_frames, int(round(tok.end / hop)))
+        if e_f <= s_f:
+            e_f = min(n_frames, s_f + max(3, int(round(0.06 / hop))))
+
+        # Respect midpoints with neighbor tokens so rescue window doesn't steal neighbor notes
+        prev_end = int(round(lyric_tokens[idx_t - 1].end / hop)) if idx_t > 0 else 0
+        next_start = int(round(lyric_tokens[idx_t + 1].start / hop)) if (idx_t + 1) < n_toks else n_frames
+
+        seg_slice = np.arange(s_f, e_f)
+        voiced = seg_slice[~np.isnan(cleaned[seg_slice])]
+
+        # Small alignment-drift rescue if primary window has too few voiced frames
+        if len(voiced) < 3:
+            lo = max(prev_end, s_f - drift_frames)
+            hi = min(next_start, e_f + drift_frames)
+            if hi > lo:
+                ext_slice = np.arange(lo, hi)
+                voiced = ext_slice[~np.isnan(cleaned[ext_slice])]
+
+        if len(voiced) < 3:
+            skipped += 1
+            continue
+
+        # Isolate core vowel frames: trim first 15% (consonant scoop) & last 10% (release),
+        # and prefer frames within -8 dB of this character's peak loudness
+        core = voiced
+        if len(voiced) >= 6:
+            trim_l = int(len(voiced) * 0.15)
+            trim_r = max(trim_l + 3, int(len(voiced) * 0.90))
+            trimmed = voiced[trim_l:trim_r]
+            if len(trimmed) >= 3:
+                core = trimmed
+
+        core_rms = rms_db[core]
+        local_peak = float(np.max(core_rms))
+        loud_core = core[core_rms >= (local_peak - 8.0)]
+        if len(loud_core) >= 3:
+            core = loud_core
+
+        raw_med = float(np.median(cleaned[core]))
+        pitch = int(round(raw_med))
+        seg_rms = float(np.mean(rms_db[core]))
+        vel = int(np.clip(55 + (seg_rms + 40.0) * (60.0 / 40.0), 45, 118))
+
+        n_start_f = int(voiced[0])
+        n_end_f = int(voiced[-1]) + 1
+        note_start = round(n_start_f * hop, 4)
+        note_end = round(max(n_end_f * hop, note_start + 0.05), 4)
+
+        # Prevent overlap with previous character's note
+        if notes and note_start < notes[-1].end:
+            if note_start - notes[-1].start >= 0.05:
+                notes[-1].end = note_start
+            else:
+                note_start = notes[-1].end
+                note_end = max(note_end, round(note_start + 0.05, 4))
+
+        decoded[n_start_f:min(n_frames, max(n_start_f + 1, int(round(note_end / hop))))] = pitch
+        notes.append(
+            NoteEvent(
+                pitch=pitch,
+                start=note_start,
+                end=note_end,
+                velocity=vel,
+                raw_median_midi=raw_med,
+                lyric=tok.text,
+            )
+        )
+
+    return notes, decoded, skipped
+
+
 def f0_to_notes(
     f0_hz: np.ndarray,
     vocal_audio: np.ndarray,
@@ -449,7 +546,8 @@ def f0_to_notes(
     lyric_tokens: Optional[List[LyricToken]] = None,
 ) -> Tuple[List[NoteEvent], dict]:
     """
-    Full vocal F0 -> NoteEvent list pipeline, with optional aligned Chinese lyrics guidance.
+    Full vocal F0 -> NoteEvent list pipeline, with optional aligned Chinese lyrics guidance
+    and optional strict One-Character-One-Note mode.
     Returns (notes, metadata_dict).
     """
     n_frames = len(f0_hz)
@@ -471,134 +569,141 @@ def f0_to_notes(
     # 3. Median & Octave Glitch Suppression
     cleaned = suppress_octave_glitches(gated, median_win=5)
 
-    # 4. Viterbi Decoding per contiguous voiced segment
-    decoded = np.full(n_frames, -1, dtype=np.int32)
-    valid = ~np.isnan(cleaned)
-    if np.any(valid):
-        idx = np.where(valid)[0]
-        splits = np.where(np.diff(idx) > 1)[0] + 1
-        for run in np.split(idx, splits):
-            if len(run) < 3:
+    filtered_by_lyrics = 0
+    skipped_unvoiced_lyrics = 0
+
+    # Branch A: Strict One-Character-One-Note Mode (requires aligned lyrics)
+    if config.one_note_per_lyric and lyric_tokens:
+        notes, decoded, skipped_unvoiced_lyrics = _extract_one_note_per_lyric(
+            cleaned=cleaned,
+            rms_db=rms_db,
+            lyric_tokens=lyric_tokens,
+            config=config,
+        )
+    else:
+        # Branch B: Standard Viterbi + Acoustic/Lyric Onset Segmentation (preserves melismas)
+        decoded = np.full(n_frames, -1, dtype=np.int32)
+        valid = ~np.isnan(cleaned)
+        if np.any(valid):
+            idx = np.where(valid)[0]
+            splits = np.where(np.diff(idx) > 1)[0] + 1
+            for run in np.split(idx, splits):
+                if len(run) < 3:
+                    continue
+                decoded[run] = viterbi_decode_segment(cleaned[run], config.vibrato_smoothing)
+
+        # 5. Extract raw note runs
+        raw_runs: List[Tuple[int, int, int]] = []  # (pitch, start_frame, end_frame)
+        t = 0
+        while t < n_frames:
+            p = int(decoded[t])
+            if p < 0:
+                t += 1
                 continue
-            decoded[run] = viterbi_decode_segment(cleaned[run], config.vibrato_smoothing)
+            start_f = t
+            while t < n_frames and int(decoded[t]) == p:
+                t += 1
+            raw_runs.append((p, start_f, t))
 
-    # 5. Extract raw note runs
-    raw_runs: List[Tuple[int, int, int]] = []  # (pitch, start_frame, end_frame)
-    t = 0
-    while t < n_frames:
-        p = int(decoded[t])
-        if p < 0:
-            t += 1
-            continue
-        start_f = t
-        while t < n_frames and int(decoded[t]) == p:
-            t += 1
-        raw_runs.append((p, start_f, t))
-
-    # 6. Merge tiny gaps between identical pitches (before onset splitting)
-    acoustic_onsets = (
-        set(detect_vocal_onset_frames(vocal_audio, sr, n_frames, config.hop_sec, config.onset_sensitivity).tolist())
-        if config.split_repeated_notes
-        else set()
-    )
-
-    # Add lyric-guided onset frames snapped to nearest local RMS dip within ±80ms
-    onset_frames = set(acoustic_onsets)
-    if config.split_repeated_notes and lyric_tokens:
-        snap_win = max(1, int(round(0.08 / config.hop_sec)))
-        for tok in lyric_tokens:
-            lf = int(round(tok.start / config.hop_sec))
-            if 0 < lf < n_frames - 1:
-                lo = max(0, lf - snap_win)
-                hi = min(n_frames, lf + snap_win + 1)
-                # Prefer an acoustic onset if one already exists nearby; else snap to local RMS valley
-                nearby = [o for o in acoustic_onsets if lo <= o < hi]
-                if nearby:
-                    best_f = min(nearby, key=lambda o: abs(o - lf))
-                else:
-                    best_f = lo + int(np.argmin(rms_db[lo:hi]))
-                onset_frames.add(best_f)
-
-    max_gap_frames = int(round(config.max_merge_gap / config.hop_sec))
-    merged_runs: List[Tuple[int, int, int]] = []
-    for p, sf_i, ef_i in raw_runs:
-        if merged_runs and merged_runs[-1][0] == p and (sf_i - merged_runs[-1][2]) <= max_gap_frames:
-            # Don't merge if there's an explicit vocal/lyric onset right at sf_i
-            has_onset = any(o in onset_frames for o in range(max(0, sf_i - 2), sf_i + 3))
-            if not has_onset:
-                prev_p, prev_s, _ = merged_runs[-1]
-                merged_runs[-1] = (prev_p, prev_s, ef_i)
-                continue
-        merged_runs.append((p, sf_i, ef_i))
-
-    # 7. Split repeated notes on same pitch using vocal + lyric onset peaks
-    min_frames = max(2, int(round(config.min_note_dur / config.hop_sec)))
-    split_runs: List[Tuple[int, int, int]] = []
-    for p, sf_i, ef_i in merged_runs:
-        if config.split_repeated_notes and (ef_i - sf_i) >= 2 * min_frames:
-            internal_onsets = sorted(
-                o for o in onset_frames
-                if (sf_i + min_frames) <= o <= (ef_i - min_frames)
-            )
-            if internal_onsets:
-                filtered_onsets = []
-                last_cut = sf_i
-                for o in internal_onsets:
-                    if (o - last_cut) >= min_frames and (ef_i - o) >= min_frames:
-                        filtered_onsets.append(o)
-                        last_cut = o
-                cuts = [sf_i] + filtered_onsets + [ef_i]
-                for a, b in zip(cuts[:-1], cuts[1:]):
-                    split_runs.append((p, a, b))
-                continue
-        split_runs.append((p, sf_i, ef_i))
-
-    # 8. Filter out short slide/scoop artifacts (< min_note_dur)
-    notes: List[NoteEvent] = []
-    for p, sf_i, ef_i in split_runs:
-        dur = (ef_i - sf_i) * config.hop_sec
-        if dur < config.min_note_dur:
-            continue
-        seg_vals = cleaned[sf_i:ef_i]
-        seg_vals = seg_vals[~np.isnan(seg_vals)]
-        raw_med = float(np.median(seg_vals)) if len(seg_vals) > 0 else float(p)
-        seg_rms = float(np.mean(rms_db[sf_i:ef_i]))
-        # Map RMS dB [-40, 0] -> MIDI velocity [55, 115]
-        vel = int(np.clip(55 + (seg_rms + 40.0) * (60.0 / 40.0), 45, 118))
-        notes.append(
-            NoteEvent(
-                pitch=p,
-                start=round(sf_i * config.hop_sec, 4),
-                end=round(ef_i * config.hop_sec, 4),
-                velocity=vel,
-                raw_median_midi=raw_med,
-            )
+        # 6. Merge tiny gaps between identical pitches (before onset splitting)
+        acoustic_onsets = (
+            set(detect_vocal_onset_frames(vocal_audio, sr, n_frames, config.hop_sec, config.onset_sensitivity).tolist())
+            if config.split_repeated_notes
+            else set()
         )
 
-    # 8.5. Optional lyric-span noise/shout filtering & lyric attachment
-    filtered_by_lyrics = 0
-    if lyric_tokens:
-        if config.filter_outside_lyrics:
-            pad = max(0.05, float(config.lyric_pad_sec))
-            # Merge overlapping padded lyric intervals
-            spans = sorted((max(0.0, tok.start - pad), tok.end + pad) for tok in lyric_tokens)
-            merged_spans: List[Tuple[float, float]] = []
-            for s, e in spans:
-                if merged_spans and s <= merged_spans[-1][1]:
-                    merged_spans[-1] = (merged_spans[-1][0], max(merged_spans[-1][1], e))
-                else:
-                    merged_spans.append((s, e))
+        # Add lyric-guided onset frames snapped to nearest local RMS dip within ±80ms
+        onset_frames = set(acoustic_onsets)
+        if config.split_repeated_notes and lyric_tokens:
+            snap_win = max(1, int(round(0.08 / config.hop_sec)))
+            for tok in lyric_tokens:
+                lf = int(round(tok.start / config.hop_sec))
+                if 0 < lf < n_frames - 1:
+                    lo = max(0, lf - snap_win)
+                    hi = min(n_frames, lf + snap_win + 1)
+                    nearby = [o for o in acoustic_onsets if lo <= o < hi]
+                    if nearby:
+                        best_f = min(nearby, key=lambda o: abs(o - lf))
+                    else:
+                        best_f = lo + int(np.argmin(rms_db[lo:hi]))
+                    onset_frames.add(best_f)
 
-            kept_notes = []
-            for n in notes:
-                mid = 0.5 * (n.start + n.end)
-                if any(s <= mid <= e for s, e in merged_spans):
-                    kept_notes.append(n)
-                else:
-                    filtered_by_lyrics += 1
-            notes = kept_notes
+        max_gap_frames = int(round(config.max_merge_gap / config.hop_sec))
+        merged_runs: List[Tuple[int, int, int]] = []
+        for p, sf_i, ef_i in raw_runs:
+            if merged_runs and merged_runs[-1][0] == p and (sf_i - merged_runs[-1][2]) <= max_gap_frames:
+                has_onset = any(o in onset_frames for o in range(max(0, sf_i - 2), sf_i + 3))
+                if not has_onset:
+                    prev_p, prev_s, _ = merged_runs[-1]
+                    merged_runs[-1] = (prev_p, prev_s, ef_i)
+                    continue
+            merged_runs.append((p, sf_i, ef_i))
 
-        _attach_lyrics_to_notes(notes, lyric_tokens)
+        # 7. Split repeated notes on same pitch using vocal + lyric onset peaks
+        min_frames = max(2, int(round(config.min_note_dur / config.hop_sec)))
+        split_runs: List[Tuple[int, int, int]] = []
+        for p, sf_i, ef_i in merged_runs:
+            if config.split_repeated_notes and (ef_i - sf_i) >= 2 * min_frames:
+                internal_onsets = sorted(
+                    o for o in onset_frames
+                    if (sf_i + min_frames) <= o <= (ef_i - min_frames)
+                )
+                if internal_onsets:
+                    filtered_onsets = []
+                    last_cut = sf_i
+                    for o in internal_onsets:
+                        if (o - last_cut) >= min_frames and (ef_i - o) >= min_frames:
+                            filtered_onsets.append(o)
+                            last_cut = o
+                    cuts = [sf_i] + filtered_onsets + [ef_i]
+                    for a, b in zip(cuts[:-1], cuts[1:]):
+                        split_runs.append((p, a, b))
+                    continue
+            split_runs.append((p, sf_i, ef_i))
+
+        # 8. Filter out short slide/scoop artifacts (< min_note_dur)
+        notes = []
+        for p, sf_i, ef_i in split_runs:
+            dur = (ef_i - sf_i) * config.hop_sec
+            if dur < config.min_note_dur:
+                continue
+            seg_vals = cleaned[sf_i:ef_i]
+            seg_vals = seg_vals[~np.isnan(seg_vals)]
+            raw_med = float(np.median(seg_vals)) if len(seg_vals) > 0 else float(p)
+            seg_rms = float(np.mean(rms_db[sf_i:ef_i]))
+            vel = int(np.clip(55 + (seg_rms + 40.0) * (60.0 / 40.0), 45, 118))
+            notes.append(
+                NoteEvent(
+                    pitch=p,
+                    start=round(sf_i * config.hop_sec, 4),
+                    end=round(ef_i * config.hop_sec, 4),
+                    velocity=vel,
+                    raw_median_midi=raw_med,
+                )
+            )
+
+        # 8.5. Optional lyric-span noise/shout filtering & lyric attachment
+        if lyric_tokens:
+            if config.filter_outside_lyrics:
+                pad = max(0.05, float(config.lyric_pad_sec))
+                spans = sorted((max(0.0, tok.start - pad), tok.end + pad) for tok in lyric_tokens)
+                merged_spans: List[Tuple[float, float]] = []
+                for s, e in spans:
+                    if merged_spans and s <= merged_spans[-1][1]:
+                        merged_spans[-1] = (merged_spans[-1][0], max(merged_spans[-1][1], e))
+                    else:
+                        merged_spans.append((s, e))
+
+                kept_notes = []
+                for n in notes:
+                    mid = 0.5 * (n.start + n.end)
+                    if any(s <= mid <= e for s, e in merged_spans):
+                        kept_notes.append(n)
+                    else:
+                        filtered_by_lyrics += 1
+                notes = kept_notes
+
+            _attach_lyrics_to_notes(notes, lyric_tokens)
 
     # 9. Detect Key & Optional Soft Scale Snap
     tonic, mode, key_corr = detect_key(notes)
@@ -617,6 +722,8 @@ def f0_to_notes(
         "note_count": len(notes),
         "lyric_tokens_aligned": len(lyric_tokens) if lyric_tokens else 0,
         "notes_filtered_outside_lyrics": filtered_by_lyrics,
+        "skipped_unvoiced_lyrics": skipped_unvoiced_lyrics,
+        "one_note_per_lyric_active": bool(config.one_note_per_lyric and lyric_tokens),
     }
     return notes, meta
 
