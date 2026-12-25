@@ -7,6 +7,7 @@ import pretty_midi
 import music21
 
 from transcriber_core import (
+    LyricToken,
     TranscriptionConfig,
     f0_to_notes,
     quantize_notes,
@@ -16,6 +17,7 @@ from transcriber_core import (
     render_comparison_audio,
     plot_pitch_and_notes,
     midi_to_name,
+    tokenize_chinese_lyrics,
 )
 
 
@@ -23,24 +25,18 @@ def synthesize_test_vocal(sr: int = 16000, hop_sec: float = 0.01):
     """
     Create realistic singing voice audio & F0 curve for:
     C4, C4, G4, G4, A4, A4, G4 (120 BPM, 0.5s per note, last note 1.0s)
-    With:
-    - +18 cents global detuning
-    - ±55 cents vibrato at 5.8 Hz
-    - Soft amplitude dip between repeated same-pitch notes (like consonants / re-articulation)
-    - Short 40ms portamento slide into A4
-    - 2-frame octave glitch (+12 semitones)
-    - Quiet -48 dB background noise
+    Plus an unscripted loud shout/bleed at t=4.25..4.45s to test lyric-span filtering!
     """
     expected = [
-        (60, 0.20, 0.68),  # C4
-        (60, 0.70, 1.18),  # C4 (repeated!)
-        (67, 1.20, 1.68),  # G4
-        (67, 1.70, 2.18),  # G4 (repeated!)
-        (69, 2.20, 2.68),  # A4
-        (69, 2.70, 3.18),  # A4 (repeated!)
-        (67, 3.20, 4.15),  # G4 (long)
+        (60, 0.20, 0.68),  # 一 C4
+        (60, 0.70, 1.18),  # 閃 C4 (repeated!)
+        (67, 1.20, 1.68),  # 一 G4
+        (67, 1.70, 2.18),  # 閃 G4 (repeated!)
+        (69, 2.20, 2.68),  # 亮 A4
+        (69, 2.70, 3.18),  # 晶 A4 (repeated!)
+        (67, 3.20, 3.85),  # 晶 G4 (long)
     ]
-    total_dur = 4.6
+    total_dur = 4.9
     n_samples = int(total_dur * sr)
     n_frames = int(total_dur / hop_sec)
 
@@ -88,14 +84,30 @@ def synthesize_test_vocal(sr: int = 16000, hop_sec: float = 0.01):
     # Inject a nasty 2-frame octave glitch inside the first G4
     f0_hz[140:142] *= 2.0
 
-    # Inject quiet background F0 bleed during silence (should be gated out by RMS energy gate)
-    f0_hz[430:450] = 330.0
+    # Inject an unscripted loud shout/ad-lib at t=4.35..4.60s (outside lyrics!)
+    s_shout, e_shout = int(4.35 * sr), int(4.60 * sr)
+    t_sh = np.arange(e_shout - s_shout) / sr
+    audio[s_shout:e_shout] += (0.5 * np.sin(2.0 * np.pi * 523.25 * t_sh)).astype(np.float32)
+    f0_hz[435:460] = 523.25
 
-    return audio, sr, f0_hz, [p for p, _, _ in expected]
+    return audio, sr, f0_hz, expected
 
 
 def main():
-    audio, sr, f0_hz, expected_pitches = synthesize_test_vocal()
+    # Test Chinese lyric tokenizer
+    sample_lrc = """
+    作詞：測試
+    [00:00.20][主歌] 一閃一閃，亮晶晶！(合聲)
+    [00:03.00] Baby 晚安
+    """
+    toks = tokenize_chinese_lyrics(sample_lrc)
+    assert toks == ["一", "閃", "一", "閃", "亮", "晶", "晶", "Baby", "晚", "安"], f"Bad tokens: {toks}"
+
+    audio, sr, f0_hz, expected = synthesize_test_vocal()
+    expected_pitches = [p for p, _, _ in expected]
+    chars = ["一", "閃", "一", "閃", "亮", "晶", "晶"]
+    lyric_tokens = [LyricToken(text=c, start=s, end=e) for c, (_, s, e) in zip(chars, expected)]
+
     cfg = TranscriptionConfig(
         auto_tune=True,
         vibrato_smoothing=3.5,
@@ -103,21 +115,27 @@ def main():
         onset_sensitivity=0.60,
         min_note_dur=0.08,
         quantize_grid="1/16",
+        filter_outside_lyrics=True,
+        lyric_pad_sec=0.25,
     )
 
-    notes, meta = f0_to_notes(f0_hz, audio, sr, cfg)
+    notes, meta = f0_to_notes(f0_hz, audio, sr, cfg, lyric_tokens=lyric_tokens)
     got_pitches = [n.pitch for n in notes]
+    got_lyrics = [n.lyric for n in notes]
 
     print("Expected pitches:", [midi_to_name(p) for p in expected_pitches])
     print("Detected pitches:", [midi_to_name(p) for p in got_pitches])
+    print("Detected lyrics :", got_lyrics)
     print("Metadata:", {k: v for k, v in meta.items() if "curve" not in k})
 
     assert abs(meta["tuning_offset_cents"] - 18.0) < 5.0, f"Tuning calibration off: {meta['tuning_offset_cents']}"
     assert got_pitches == expected_pitches, f"Mismatch! expected {expected_pitches}, got {got_pitches}"
+    assert got_lyrics == chars, f"Lyrics mismatch! expected {chars}, got {got_lyrics}"
+    assert meta["notes_filtered_outside_lyrics"] == 1, "Expected unscripted shout to be filtered!"
 
     q_notes = quantize_notes(notes, bpm=120.0, grid="1/16")
-    print("Quantized count:", len(q_notes))
     assert [n.pitch for n in q_notes] == expected_pitches
+    assert [n.lyric for n in q_notes] == chars
 
     jianpu = format_jianpu_and_notes(q_notes, bpm=120.0, key_tonic=meta["key_tonic"], key_mode=meta["key_mode"])
     print("\n" + jianpu)
@@ -135,7 +153,10 @@ def main():
 
         export_musicxml(q_notes, xml_path, bpm=120.0, key_tonic=meta["key_tonic"], key_mode=meta["key_mode"])
         parsed = music21.converter.parse(xml_path)
-        assert len(list(parsed.flatten().notes)) >= len(expected_pitches)
+        xml_notes = list(parsed.flatten().notes)
+        assert len(xml_notes) >= len(expected_pitches)
+        xml_lyrics = [n.lyric for n in xml_notes if n.lyric]
+        assert xml_lyrics == chars, f"MusicXML lyrics mismatch: {xml_lyrics}"
 
         render_comparison_audio(audio, sr, notes, mel_wav, cmp_wav)
         assert os.path.getsize(mel_wav) > 1000
@@ -144,7 +165,7 @@ def main():
         plot_pitch_and_notes(meta["cleaned_midi_curve"], notes, cfg.hop_sec, png_path)
         assert os.path.getsize(png_path) > 5000
 
-    print("\nALL TESTS PASSED PERFECTLY!")
+    print("\nALL TESTS (INCLUDING CHINESE LYRICS + SHOUT FILTER + MUSICXML) PASSED PERFECTLY!")
 
 
 if __name__ == "__main__":

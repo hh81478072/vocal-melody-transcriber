@@ -5,8 +5,7 @@ from pathlib import Path
 
 
 def to_source_lines(text: str):
-    lines = text.splitlines(keepends=True)
-    return lines
+    return text.splitlines(keepends=True)
 
 
 def make_markdown_cell(md: str) -> dict:
@@ -31,14 +30,17 @@ def build_notebook():
     base_dir = Path(__file__).parent
     core_code = (base_dir / "transcriber_core.py").read_text(encoding="utf-8")
 
-    md_intro = """# 🎤 高精度人聲主旋律採譜工具（Google Colab 免費 GPU 版）
+    md_intro = """# 🎤 高精度中文人聲主旋律採譜工具（Google Colab 免費 GPU 版）
 
-這個工具專為**人聲主旋律採譜**設計，透過四階段管線大幅改善一般免費採譜網站「音不準、抖音亂跳、殘響拖音、同音黏在一起」的問題：
+這個工具專為**人聲主旋律採譜（特別針對中文歌、和聲與喊叫優化）**設計，透過五階段管線大幅改善一般免費採譜網站「音不準、和聲干擾、抖音亂跳、殘響拖音、同音黏在一起」的問題：
 
-1. **BS-RoFormer 人聲分離**：目前開源最強級別的人聲分離模型，乾淨剝離伴奏干擾。
-2. **Mel-Band RoFormer 去殘響（選用）**：消除錄音室 Echo / Reverb 尾巴，讓起音與收尾更銳利。
-3. **FCPE 專精歌聲高精音高提取**：專為歌聲設計的深度學習 F0 模型，不會像多音模型一樣誤判泛音。
-4. **樂理後處理引擎**：自動調音基準校正（非 A4=440Hz 也能校準）、Viterbi 抖音平滑、同音重複字起音切分、調性偵測、節拍量化。
+1. **BS-RoFormer 人聲分離**：高分離度剝離伴奏干擾。
+2. **Mel-Band RoFormer 主唱／和聲分離（Karaoke 模型）**：把副歌和聲與背景喊叫剝離，只保留**純主唱**！
+3. **Mel-Band RoFormer 去殘響（De-Reverb）**：消除錄音室 Echo / Reverb 尾巴，讓起收音更俐落。
+4. **TorchFCPE 專精歌聲高精音高提取 ＋ 可調喊叫過濾門檻**：專為歌聲設計的 F0 模型，可自動忽略無固定音高的喊叫／唸白。
+5. **中文歌詞對齊輔助（選填）＋ 樂理後處理引擎**：
+   - 貼上中文歌詞（支援繁／簡體與 LRC 歌詞），自動對齊每個字的時間，**精準切分同音重複字、濾掉間奏／喊叫雜音，並直接把歌詞寫進 MusicXML 五線譜！**
+   - 內建自動調音基準校正（修正非 A4=440Hz）、Viterbi 抖音平滑、調性偵測與雙軌疊加試聽。
 
 ### 🚀 使用前必做步驟
 1. 點選上方選單：**執行階段 → 變更執行階段類型 → 硬體加速器選 `T4 GPU` → 儲存**。
@@ -63,6 +65,7 @@ else:
 packages = [
     sep_pkg,
     "torchfcpe",
+    "stable-ts",
     "librosa",
     "soundfile",
     "pretty_midi",
@@ -72,24 +75,24 @@ packages = [
     "scipy",
 ]
 
-print("📦 正在安裝套件，請稍候...")
+print("📦 正在安裝套件（含 BS-RoFormer、TorchFCPE、中文歌詞對齊引擎），請稍候...")
 subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *packages])
 print("✅ 所有套件安裝完成！請繼續執行步驟 2。")
 """
 
     cell_core = (
-        "# @title 步驟 2：載入高精度人聲採譜核心引擎\n"
+        "# @title 步驟 2：載入高精度人聲採譜核心引擎（含去和聲＋中文歌詞對齊）\n"
         + core_code
         + """
 
 # ==============================================================================
-# Colab AI 模型整合層：BS-RoFormer 人聲分離 / 去殘響 + TorchFCPE 歌聲音高提取
+# Colab AI 模型整合層：BS-RoFormer 人聲分離 / Karaoke 去和聲 / De-Reverb + FCPE + 中文歌詞對齊
 # ==============================================================================
 import gc
+import hashlib
 import os
 import shutil
 import tempfile
-import traceback
 from pathlib import Path
 import torch
 
@@ -97,20 +100,26 @@ MODEL_DIR = "/content/vocal_models"
 os.makedirs(MODEL_DIR, exist_ok=True)
 
 VOCAL_SEP_MODEL = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
+KARAOKE_MODEL = "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt"
 DEREVERB_MODEL = "dereverb_mel_band_roformer_anvuew_sdr_19.1729.ckpt"
 
 _FCPE_MODEL = None
 _FCPE_DEVICE = None
-_SEPARATION_CACHE = {}  # (sha256, do_separate, do_dereverb) -> (bpm, clean_vocal_wav_path)
+_WHISPER_ALIGN_MODELS = {}  # model_size -> stable_whisper model
+_SEPARATION_CACHE = {}      # (sha256, do_sep, do_karaoke, do_dereverb) -> (bpm, clean_vocal_wav)
+_LYRICS_CACHE = {}          # (vocal_path, lyrics_hash, whisper_size) -> List[LyricToken]
 
 
 def _file_sha256(path: str) -> str:
-    import hashlib
     h = hashlib.sha256()
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _text_sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def _resolve_sep_paths(output_files, output_dir: str):
@@ -134,11 +143,17 @@ def separate_clean_vocals(
     input_audio_path: str,
     work_dir: str,
     do_separate: bool = True,
+    do_karaoke: bool = True,
     do_dereverb: bool = True,
     progress_cb=None,
 ) -> str:
-    \"\"\"Run BS-RoFormer vocal separation and optional Mel-Band RoFormer dereverb.\"\"\"
-    if not do_separate and not do_dereverb:
+    \"\"\"
+    3-stage vocal cleaning pipeline:
+    1. BS-RoFormer: separate Vocals from full mix
+    2. Mel-Band RoFormer Karaoke: keep Lead Vocals, strip backing harmonies & background shouts
+    3. Mel-Band RoFormer De-Reverb: strip studio reverb/echo tails
+    \"\"\"
+    if not do_separate and not do_karaoke and not do_dereverb:
         return input_audio_path
 
     from audio_separator.separator import Separator
@@ -147,7 +162,7 @@ def separate_clean_vocals(
 
     if do_separate:
         if progress_cb:
-            progress_cb(0.15, desc="正在用 BS-RoFormer 分離純人聲（首次會自動下載模型）...")
+            progress_cb(0.10, desc="步驟 1/3：用 BS-RoFormer 分離純人聲（首次會下載模型）...")
         sep_dir = os.path.join(work_dir, "step1_vocals")
         os.makedirs(sep_dir, exist_ok=True)
         sep = Separator(
@@ -158,7 +173,7 @@ def separate_clean_vocals(
         )
         sep.load_model(model_filename=VOCAL_SEP_MODEL)
         out_files = _resolve_sep_paths(sep.separate(current_path), sep_dir)
-        vocal_path = _pick_stem(out_files, ["(Vocals)", "vocals"])
+        vocal_path = _pick_stem(out_files, ["(vocals)", "vocals"])
         if not vocal_path:
             raise RuntimeError("人聲分離未能產生輸出檔，請確認輸入音檔格式正確。")
         current_path = vocal_path
@@ -167,10 +182,34 @@ def separate_clean_vocals(
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
+    if do_karaoke:
+        if progress_cb:
+            progress_cb(0.30, desc="步驟 2/3：用 Karaoke 模型去除和聲與背景喊叫（只留主唱）...")
+        kar_dir = os.path.join(work_dir, "step2_lead_vocal")
+        os.makedirs(kar_dir, exist_ok=True)
+        try:
+            sep_k = Separator(
+                model_file_dir=MODEL_DIR,
+                output_dir=kar_dir,
+                output_format="WAV",
+                output_single_stem="Vocals",
+            )
+            sep_k.load_model(model_filename=KARAOKE_MODEL)
+            out_files = _resolve_sep_paths(sep_k.separate(current_path), kar_dir)
+            lead_path = _pick_stem(out_files, ["(vocals)", "lead", "vocals"])
+            if lead_path:
+                current_path = lead_path
+            del sep_k
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception as e:
+            print(f"⚠️ 去除和聲模型執行略過（改用原始分離人聲）：{e}")
+
     if do_dereverb:
         if progress_cb:
-            progress_cb(0.45, desc="正在去除人聲殘響與回音（De-Reverb）...")
-        dr_dir = os.path.join(work_dir, "step2_dereverb")
+            progress_cb(0.48, desc="步驟 3/3：去除人聲殘響與回音（De-Reverb）...")
+        dr_dir = os.path.join(work_dir, "step3_dereverb")
         os.makedirs(dr_dir, exist_ok=True)
         try:
             sep_dr = Separator(
@@ -188,9 +227,81 @@ def separate_clean_vocals(
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
         except Exception as e:
-            print(f"⚠️ 去殘響模型執行略過（改用原始分離人聲）：{e}")
+            print(f"⚠️ 去殘響模型執行略過（改用上一步人聲）：{e}")
 
     return current_path
+
+
+def align_chinese_lyrics(
+    vocal_audio_path: str,
+    raw_lyrics: str,
+    whisper_size: str = "small",
+    progress_cb=None,
+):
+    \"\"\"
+    Align user-provided Chinese lyrics to the clean lead vocal track at character level
+    using stable-ts (Whisper forced alignment).
+    \"\"\"
+    tokens = tokenize_chinese_lyrics(raw_lyrics)
+    if not tokens:
+        return [], "未提供有效歌詞"
+
+    cache_key = (vocal_audio_path, _text_sha256(" ".join(tokens)), whisper_size)
+    if cache_key in _LYRICS_CACHE:
+        return _LYRICS_CACHE[cache_key], f"已對齊 {len(_LYRICS_CACHE[cache_key])} 個字（快取）"
+
+    if progress_cb:
+        progress_cb(0.58, desc=f"正在用 Whisper ({whisper_size}) 對齊中文歌詞時間軸（共 {len(tokens)} 字）...")
+
+    try:
+        import stable_whisper
+
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        if whisper_size not in _WHISPER_ALIGN_MODELS:
+            _WHISPER_ALIGN_MODELS[whisper_size] = stable_whisper.load_model(whisper_size, device=device)
+        model = _WHISPER_ALIGN_MODELS[whisper_size]
+
+        # Insert spaces between Chinese characters so stable-ts yields per-character timestamps!
+        spaced_text = " ".join(tokens)
+        result = model.align(
+            vocal_audio_path,
+            spaced_text,
+            language="zh",
+            regroup=False,
+            original_split=False,
+            vad=False,
+        )
+
+        aligned: List[LyricToken] = []
+        if result is not None:
+            for seg in result.segments:
+                for w in getattr(seg, "words", []):
+                    w_txt = w.word.strip()
+                    if not w_txt:
+                        continue
+                    s_t = float(w.start)
+                    e_t = float(w.end)
+                    if e_t <= s_t:
+                        e_t = s_t + 0.08
+                    # If Whisper merged multiple CJK chars into one word, split duration evenly
+                    sub_toks = tokenize_chinese_lyrics(w_txt)
+                    if not sub_toks:
+                        continue
+                    if len(sub_toks) == 1:
+                        aligned.append(LyricToken(text=sub_toks[0], start=s_t, end=e_t))
+                    else:
+                        step = (e_t - s_t) / len(sub_toks)
+                        for idx_c, ch in enumerate(sub_toks):
+                            aligned.append(LyricToken(text=ch, start=s_t + idx_c * step, end=s_t + (idx_c + 1) * step))
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        _LYRICS_CACHE[cache_key] = aligned
+        return aligned, f"成功對齊 {len(aligned)} / {len(tokens)} 個字"
+    except Exception as e:
+        print(f"⚠️ 中文歌詞對齊發生錯誤（將略過歌詞輔助並繼續採譜）：{e}")
+        return [], f"歌詞對齊略過（{e}）"
 
 
 def extract_f0_fcpe(
@@ -199,7 +310,7 @@ def extract_f0_fcpe(
     hop_size: int = 160,
     f0_min: float = 80.0,
     f0_max: float = 1050.0,
-    threshold: float = 0.006,
+    threshold: float = 0.01,
 ) -> np.ndarray:
     \"\"\"Extract high-precision singing voice F0 using TorchFCPE (chunked for long audio).\"\"\"
     global _FCPE_MODEL, _FCPE_DEVICE
@@ -209,7 +320,6 @@ def extract_f0_fcpe(
         _FCPE_MODEL = spawn_bundled_infer_model(device=device)
         _FCPE_DEVICE = device
 
-    # Process in 120-second chunks to prevent GPU OOM on long songs
     chunk_sec = 120
     chunk_samples = chunk_sec * sr
     total_samples = len(vocal_audio_16k)
@@ -226,7 +336,7 @@ def extract_f0_fcpe(
                 tensor,
                 sr=sr,
                 decoder_mode="local_argmax",
-                threshold=threshold,
+                threshold=float(threshold),
                 f0_min=float(f0_min),
                 f0_max=float(f0_max),
                 interp_uv=False,
@@ -244,10 +354,15 @@ def extract_f0_fcpe(
 
 def run_vocal_transcription_pipeline(
     audio_path: str,
+    lyrics_text: str = "",
+    whisper_size: str = "small",
+    filter_outside_lyrics: bool = True,
     do_separate: bool = True,
+    do_karaoke: bool = True,
     do_dereverb: bool = True,
     auto_tune: bool = True,
     soft_scale_snap: bool = False,
+    fcpe_threshold: float = 0.01,
     vibrato_smoothing: float = 3.5,
     split_repeated_notes: bool = True,
     onset_sensitivity: float = 0.55,
@@ -265,13 +380,13 @@ def run_vocal_transcription_pipeline(
 
     work_dir = tempfile.mkdtemp(prefix="vocal_transcribe_")
     base_name = Path(audio_path).stem
-    cache_key = (_file_sha256(audio_path), bool(do_separate), bool(do_dereverb))
+    cache_key = (_file_sha256(audio_path), bool(do_separate), bool(do_karaoke), bool(do_dereverb))
 
-    # 0 & 1. Reuse cached separation + BPM when tweaking post-processing parameters on the same song!
+    # 0 & 1. Reuse cached vocal cleaning + BPM when tweaking post-processing parameters on the same song!
     if cache_key in _SEPARATION_CACHE and os.path.exists(_SEPARATION_CACHE[cache_key][1]):
         auto_bpm, clean_vocal_path = _SEPARATION_CACHE[cache_key]
         if progress:
-            progress(0.55, desc="命中人聲分離快取，直接進入音高提取（秒速重跑）...")
+            progress(0.50, desc="命中主唱分離快取，直接進入對齊與採譜...")
     else:
         if progress:
             progress(0.05, desc="讀取音檔與分析曲速（BPM）...")
@@ -282,28 +397,49 @@ def run_vocal_transcription_pipeline(
             audio_path,
             work_dir=work_dir,
             do_separate=do_separate,
+            do_karaoke=do_karaoke,
             do_dereverb=do_dereverb,
             progress_cb=progress,
         )
-        # Persist cached vocal copy outside transient output folder
         cache_dir = "/content/vocal_cache"
         os.makedirs(cache_dir, exist_ok=True)
-        cached_vocal = os.path.join(cache_dir, f"{cache_key[0][:12]}_{int(do_separate)}_{int(do_dereverb)}.wav")
+        cached_vocal = os.path.join(
+            cache_dir,
+            f"{cache_key[0][:12]}_{int(do_separate)}_{int(do_karaoke)}_{int(do_dereverb)}.wav",
+        )
         shutil.copy2(clean_vocal_path, cached_vocal)
         clean_vocal_path = cached_vocal
         _SEPARATION_CACHE[cache_key] = (auto_bpm, clean_vocal_path)
 
     bpm = float(manual_bpm) if (manual_bpm and manual_bpm > 20) else auto_bpm
 
-    # 2. Load separated vocal at 16kHz for TorchFCPE
-    if progress:
-        progress(0.68, desc="正在用 FCPE 提取高精度人聲音高曲線...")
-    vocal_16k, sr16 = librosa.load(clean_vocal_path, sr=16000, mono=True)
-    f0_hz = extract_f0_fcpe(vocal_16k, sr=sr16, hop_size=160, f0_min=f0_min, f0_max=f0_max)
+    # 1.5 Optional Chinese lyrics forced alignment
+    lyric_tokens = []
+    lyric_status = "未使用歌詞輔助"
+    if lyrics_text and lyrics_text.strip():
+        lyric_tokens, lyric_status = align_chinese_lyrics(
+            clean_vocal_path,
+            raw_lyrics=lyrics_text,
+            whisper_size=whisper_size,
+            progress_cb=progress,
+        )
 
-    # 3. Musical post-processing: tuning calibration, Viterbi vibrato smoothing, onset splitting
+    # 2. Load separated lead vocal at 16kHz for TorchFCPE
     if progress:
-        progress(0.80, desc="正在進行調音校正、抖音平滑與同音切分...")
+        progress(0.70, desc="正在用 FCPE 提取高精度主唱音高曲線...")
+    vocal_16k, sr16 = librosa.load(clean_vocal_path, sr=16000, mono=True)
+    f0_hz = extract_f0_fcpe(
+        vocal_16k,
+        sr=sr16,
+        hop_size=160,
+        f0_min=f0_min,
+        f0_max=f0_max,
+        threshold=float(fcpe_threshold),
+    )
+
+    # 3. Musical post-processing: tuning calibration, Viterbi vibrato smoothing, lyric + acoustic onset splitting
+    if progress:
+        progress(0.82, desc="正在進行調音校正、抖音平滑、同音切分與歌詞對應...")
     cfg = TranscriptionConfig(
         hop_sec=0.01,
         f0_min=float(f0_min),
@@ -318,14 +454,15 @@ def run_vocal_transcription_pipeline(
         quantize_grid=str(quantize_grid),
         manual_bpm=float(manual_bpm),
         time_signature=str(time_signature),
+        filter_outside_lyrics=bool(filter_outside_lyrics),
     )
 
-    notes_raw, meta = f0_to_notes(f0_hz, vocal_16k, sr16, cfg)
+    notes_raw, meta = f0_to_notes(f0_hz, vocal_16k, sr16, cfg, lyric_tokens=lyric_tokens or None)
     notes_quant = quantize_notes(notes_raw, bpm=bpm, grid=quantize_grid)
 
-    # 4. Export MIDI, MusicXML, Comparison Audio, Visual Plot & Jianpu preview
+    # 4. Export MIDI, MusicXML (with lyrics!), Comparison Audio, Visual Plot & Jianpu preview
     if progress:
-        progress(0.90, desc="正在產生 MIDI、MusicXML 五線譜與對照試聽音檔...")
+        progress(0.92, desc="正在產生 MIDI、帶歌詞 MusicXML 五線譜與對照試聽音檔...")
     out_dir = os.path.join(work_dir, "outputs")
     os.makedirs(out_dir, exist_ok=True)
 
@@ -335,7 +472,7 @@ def run_vocal_transcription_pipeline(
     melody_wav_path = os.path.join(out_dir, f"{base_name}_melody_synth.wav")
     compare_wav_path = os.path.join(out_dir, f"{base_name}_compare_vocal_melody.wav")
     plot_png_path = os.path.join(out_dir, f"{base_name}_pitch_check.png")
-    vocal_out_wav = os.path.join(out_dir, f"{base_name}_vocals_clean.wav")
+    vocal_out_wav = os.path.join(out_dir, f"{base_name}_lead_vocal_clean.wav")
     sf.write(vocal_out_wav, vocal_16k, sr16)
 
     export_midi(notes_quant, mid_quant_path, bpm=bpm)
@@ -348,7 +485,6 @@ def run_vocal_transcription_pipeline(
         key_mode=meta["key_mode"],
         time_signature=time_signature,
     )
-    # Render comparison audio using expressive timing so ear-checking aligns perfectly with singing!
     render_comparison_audio(vocal_16k, sr16, notes_raw, melody_wav_path, compare_wav_path)
     plot_pitch_and_notes(meta["cleaned_midi_curve"], notes_raw, cfg.hop_sec, plot_png_path)
 
@@ -357,13 +493,15 @@ def run_vocal_transcription_pipeline(
         notes_quant, bpm=bpm, key_tonic=meta["key_tonic"], key_mode=meta["key_mode"], beats_per_bar=beats_per_bar
     )
 
+    lyric_extra = f"（並依歌詞濾掉 `{meta['notes_filtered_outside_lyrics']}` 個非歌詞區雜音／喊叫）" if lyric_tokens else ""
     summary = (
         f"### ✅ 採譜完成摘要\\n"
         f"- **偵測調性**：`{meta['key_name']}`（信心度 {meta['key_confidence']:.2f}）\\n"
         f"- **偵測曲速**：`{bpm:.1f} BPM`（拍號 `{time_signature}`）\\n"
         f"- **調音偏移校正**：`{meta['tuning_offset_cents']:+.1f} cents`（估算 A4 ≈ `{meta['estimated_a4_hz']} Hz`）\\n"
-        f"- **共擷取音符**：`{len(notes_raw)}` 個（量化後 `{len(notes_quant)}` 個）\\n\\n"
-        f"> 💡 **驗收小技巧**：先聽下方 **「原人聲＋採譜旋律疊加對照」**，如果覺得某處微飄或切太碎，微調左側參數再按一次（同一首歌已快取分離結果，重跑只需 2～3 秒）！"
+        f"- **共擷取音符**：`{len(notes_raw)}` 個（量化後 `{len(notes_quant)}` 個）{lyric_extra}\\n"
+        f"- **歌詞對齊狀態**：{lyric_status}\\n\\n"
+        f"> 💡 **驗收小技巧**：先聽 **「① 原主唱＋採譜旋律疊加對照」**；若喊叫段仍冒出亂音，把「喊叫／噪音過濾門檻」拉高到 `0.02~0.05` 再按一次（同一首歌已快取分離結果，重跑只需 2～3 秒）！"
     )
 
     if progress:
@@ -381,7 +519,7 @@ def run_vocal_transcription_pipeline(
         xml_path,
     )
 
-print("✅ 採譜核心引擎載入完成！請繼續執行步驟 3 啟動網頁介面。")
+print("✅ 採譜核心引擎（含去和聲＋中文歌詞對齊）載入完成！請繼續執行步驟 3 啟動網頁介面。")
 """
     )
 
@@ -392,10 +530,15 @@ import gradio as gr
 
 def ui_transcribe(
     audio_file,
+    lyrics_text,
+    whisper_size,
+    filter_outside_lyrics,
     do_separate,
+    do_karaoke,
     do_dereverb,
     auto_tune,
     soft_scale_snap,
+    fcpe_threshold,
     vibrato_smoothing,
     split_repeated_notes,
     onset_sensitivity,
@@ -410,10 +553,15 @@ def ui_transcribe(
 ):
     return run_vocal_transcription_pipeline(
         audio_path=audio_file,
+        lyrics_text=lyrics_text,
+        whisper_size=whisper_size,
+        filter_outside_lyrics=filter_outside_lyrics,
         do_separate=do_separate,
+        do_karaoke=do_karaoke,
         do_dereverb=do_dereverb,
         auto_tune=auto_tune,
         soft_scale_snap=soft_scale_snap,
+        fcpe_threshold=fcpe_threshold,
         vibrato_smoothing=vibrato_smoothing,
         split_repeated_notes=split_repeated_notes,
         onset_sensitivity=onset_sensitivity,
@@ -431,36 +579,59 @@ def ui_transcribe(
 # Gradio 5 & 6 compatible theme placement
 _launch_params = inspect.signature(gr.Blocks.launch).parameters
 _theme_in_launch = "theme" in _launch_params
-_blocks_kwargs = {"title": "高精度人聲主旋律採譜工具"}
+_blocks_kwargs = {"title": "高精度中文人聲主旋律採譜工具"}
 if not _theme_in_launch:
     _blocks_kwargs["theme"] = gr.themes.Soft()
 
 with gr.Blocks(**_blocks_kwargs) as demo:
     gr.Markdown(
         \"\"\"
-        # 🎤 高精度人聲主旋律採譜工具
-        **BS-RoFormer 人聲分離 ＋ De-Reverb 去殘響 ＋ FCPE 歌聲音高提取 ＋ Viterbi 抖音平滑**
-        上傳任何歌曲（MP3 / WAV / FLAC / M4A），自動輸出 **MIDI、MusicXML 五線譜、簡譜預覽**，並提供 **原人聲＋採譜疊加試聽** 方便立刻檢查音準！
+        # 🎤 高精度中文人聲主旋律採譜工具
+        **BS-RoFormer 人聲分離 ＋ Karaoke 去和聲（只留主唱）＋ De-Reverb 去殘響 ＋ TorchFCPE ＋ 中文歌詞對齊**
         \"\"\"
     )
 
     with gr.Row():
         with gr.Column(scale=4):
-            audio_in = gr.Audio(label="1. 上傳歌曲或清唱音檔", type="filepath")
+            audio_in = gr.Audio(label="1. 上傳歌曲或清唱音檔（MP3 / WAV / FLAC / M4A）", type="filepath")
 
-            gr.Markdown("### 2. 常用設定")
-            do_separate = gr.Checkbox(value=True, label="先分離人聲（BS-RoFormer）— 若上傳純清唱可取消勾選")
-            do_dereverb = gr.Checkbox(value=True, label="去除人聲殘響/回音（De-Reverb）— 讓收尾音更乾淨")
+            gr.Markdown("### 2. 人聲淨化（解決伴奏、和聲與殘響干擾）")
+            do_separate = gr.Checkbox(value=True, label="分離人聲（BS-RoFormer）— 純清唱檔可取消")
+            do_karaoke = gr.Checkbox(value=True, label="去除和聲與背景喊叫，只留主唱（Karaoke 模型｜強烈建議開啟）")
+            do_dereverb = gr.Checkbox(value=True, label="去除殘響／回音（De-Reverb）— 讓收尾音更俐落")
+
+            gr.Markdown("### 3. 中文歌詞輔助（選填：強化同音切分、濾掉喊叫雜音、自動寫進五線譜）")
+            lyrics_in = gr.Textbox(
+                label="貼上中文歌詞（留空代表不使用；支援一般文字或 LRC 歌詞，會自動去除標點與時間標記）",
+                placeholder="例如：\\n一閃一閃亮晶晶\\n滿天都是小星星\\n...",
+                lines=6,
+            )
+            with gr.Row():
+                whisper_size = gr.Dropdown(
+                    ["small", "medium"],
+                    value="small",
+                    label="歌詞對齊模型（small 快 / medium 中文更準）",
+                )
+                filter_outside_lyrics = gr.Checkbox(
+                    value=True,
+                    label="自動濾掉非歌詞區的喊叫／間奏雜音",
+                )
+
+            gr.Markdown("### 4. 音準校正設定")
             auto_tune = gr.Checkbox(value=True, label="自動校正調音偏移（修正非 A4=440Hz 的歌曲）")
             soft_scale_snap = gr.Checkbox(
                 value=False,
                 label="溫和調性輔助校正（只微調半音邊界的游移音，保留刻意變化音）",
             )
+            fcpe_threshold = gr.Slider(
+                0.004, 0.08, value=0.01, step=0.002,
+                label="喊叫／唸白過濾門檻（預設 0.01；若喊叫段常冒出亂音，可調高到 0.02～0.05）",
+            )
 
-            with gr.Accordion("⚙️ 進階音準與切分微調（預設已針對流行歌優化）", open=False):
+            with gr.Accordion("⚙️ 進階微調（抖音平滑、切分、BPM 與拍號）", open=False):
                 vibrato_smoothing = gr.Slider(
                     1.0, 8.0, value=3.5, step=0.5,
-                    label="抖音平滑強度（越高越不易因抖音跳音；快速轉音多的歌可調低至 2.0~2.5）",
+                    label="抖音平滑強度（越高越不易因抖音跳音；快速轉音多的歌可調低至 2.0～2.5）",
                 )
                 split_repeated_notes = gr.Checkbox(value=True, label="啟用同音重複切分（切開同一個音連唱多字）")
                 onset_sensitivity = gr.Slider(
@@ -469,7 +640,7 @@ with gr.Blocks(**_blocks_kwargs) as demo:
                 )
                 energy_gate_db = gr.Slider(
                     -55, -20, value=-38, step=1,
-                    label="靜音/氣音過濾門檻 (dB)（覺得漏抓小聲尾音就往左調，雜訊多就往右調）",
+                    label="靜音／氣音過濾門檻 (dB)（覺得漏抓小聲尾音就往左調，雜訊多就往右調）",
                 )
                 min_note_dur = gr.Slider(
                     0.04, 0.20, value=0.08, step=0.01,
@@ -489,31 +660,36 @@ with gr.Blocks(**_blocks_kwargs) as demo:
             summary_out = gr.Markdown("### 等待上傳音檔...")
 
             gr.Markdown("### 🎧 試聽檢查（先聽疊加對照最準！）")
-            compare_audio = gr.Audio(label="① 原人聲 ＋ 採譜旋律疊加對照（立刻聽出音準是否貼合）", type="filepath")
+            compare_audio = gr.Audio(label="① 原主唱 ＋ 採譜旋律疊加對照（立刻聽出音準是否貼合）", type="filepath")
             with gr.Row():
                 melody_audio = gr.Audio(label="② 純採譜旋律試聽（電鋼琴音色）", type="filepath")
-                vocal_audio = gr.Audio(label="③ 分離後的乾淨人聲", type="filepath")
+                vocal_audio = gr.Audio(label="③ 淨化後的純主唱（檢查和聲是否除乾淨）", type="filepath")
 
             gr.Markdown("### 📥 下載樂譜與 MIDI 檔案")
             with gr.Row():
                 mid_quant_file = gr.File(label="MIDI（拍點量化版｜推薦匯入 MuseScore）")
                 mid_raw_file = gr.File(label="MIDI（原始唱腔時值版）")
-                xml_file = gr.File(label="MusicXML 五線譜（可用免費 MuseScore 開啟/印 PDF）")
+                xml_file = gr.File(label="MusicXML 五線譜（有填歌詞會直接帶歌詞！）")
 
             with gr.Tabs():
                 with gr.Tab("📊 音高曲線 vs 採譜音符對照圖"):
                     plot_out = gr.Image(label="藍線 = 校正後人聲音高曲線｜橘塊 = 採譜輸出音符", type="filepath")
-                with gr.Tab("📝 首調簡譜 / 音名文字預覽"):
-                    jianpu_out = gr.Textbox(label="逐小節簡譜與音名", lines=16, interactive=False)
+                with gr.Tab("📝 首調簡譜 / 音名 / 歌詞預覽"):
+                    jianpu_out = gr.Textbox(label="逐小節簡譜、音名與歌詞", lines=16, interactive=False)
 
     run_btn.click(
         fn=ui_transcribe,
         inputs=[
             audio_in,
+            lyrics_in,
+            whisper_size,
+            filter_outside_lyrics,
             do_separate,
+            do_karaoke,
             do_dereverb,
             auto_tune,
             soft_scale_snap,
+            fcpe_threshold,
             vibrato_smoothing,
             split_repeated_notes,
             onset_sensitivity,

@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
@@ -44,12 +45,20 @@ JIANPU_MAP = {
 
 
 @dataclass
+class LyricToken:
+    text: str
+    start: float          # seconds
+    end: float            # seconds
+
+
+@dataclass
 class NoteEvent:
     pitch: int            # MIDI pitch (0-127)
     start: float          # seconds
     end: float            # seconds
     velocity: int         # 1-127
     raw_median_midi: float = 0.0  # continuous median MIDI before rounding
+    lyric: str = ""       # optional aligned Chinese character / syllable
 
 
 @dataclass
@@ -68,6 +77,38 @@ class TranscriptionConfig:
     quantize_grid: str = "1/16"         # "1/16", "1/8", or "none"
     manual_bpm: float = 0.0             # 0 = auto detect from full mix
     time_signature: str = "4/4"
+    filter_outside_lyrics: bool = True  # filter non-lyric shouts/bleed when lyrics are provided
+    lyric_pad_sec: float = 0.25         # padding around aligned lyric spans
+
+
+def tokenize_chinese_lyrics(raw_text: str) -> List[str]:
+    """
+    Clean raw Chinese (or mixed Chinese/English) lyrics into singable units:
+    - Strips LRC timestamps [00:12.34], section tags [副歌]/[Chorus], and metadata lines
+    - Splits each CJK character into its own token so forced alignment gives per-char timings
+    - Keeps English words together as single tokens
+    """
+    if not raw_text or not raw_text.strip():
+        return []
+
+    cleaned_lines = []
+    for line in raw_text.splitlines():
+        # Strip LRC timestamps like [01:23.45] or [01:23]
+        line = re.sub(r"\[\d{1,2}:\d{2}(?:\.\d{1,3})?\]", "", line)
+        # Strip bracketed section headers like [Chorus], [副歌], (合聲), （間奏）
+        line = re.sub(r"\[[^\]]*\]|【[^】]*】|\([^)]*\)|（[^）]*）", "", line)
+        line = line.strip()
+        if not line:
+            continue
+        # Skip common lyric credit lines like "作詞：xxx" / "作曲：xxx"
+        if re.match(r"^(作詞|作曲|編曲|製作|演唱|詞|曲)\s*[:：]", line):
+            continue
+        cleaned_lines.append(line)
+
+    text = " ".join(cleaned_lines)
+    # Extract individual CJK characters OR contiguous Latin/apostrophe words
+    tokens = re.findall(r"[\u4e00-\u9fff\u3400-\u4dbf]|[A-Za-z0-9]+(?:'[A-Za-z]+)?", text)
+    return tokens
 
 
 def midi_to_name(midi_num: int) -> str:
@@ -350,8 +391,54 @@ def apply_soft_scale_snap(notes: List[NoteEvent], tonic: int, mode: str) -> List
                 pitch += 1
             elif err < -0.25 and ((pitch - 1) % 12) in scale_pcs:
                 pitch -= 1
-        out.append(NoteEvent(pitch=pitch, start=n.start, end=n.end, velocity=n.velocity, raw_median_midi=n.raw_median_midi))
+        out.append(
+            NoteEvent(
+                pitch=pitch,
+                start=n.start,
+                end=n.end,
+                velocity=n.velocity,
+                raw_median_midi=n.raw_median_midi,
+                lyric=n.lyric,
+            )
+        )
     return out
+
+
+def _attach_lyrics_to_notes(notes: List[NoteEvent], lyric_tokens: List[LyricToken]) -> None:
+    """
+    Monotonically attach each aligned LyricToken to its best overlapping NoteEvent.
+    Preserves melismas (a long lyric spanning multiple notes attaches to the first note).
+    """
+    if not notes or not lyric_tokens:
+        return
+
+    note_idx = 0
+    n_notes = len(notes)
+    for tok in lyric_tokens:
+        tok_mid = 0.5 * (tok.start + tok.end)
+        best_i = -1
+        best_score = -1e9
+
+        # Search forward from current note_idx (with small tolerance)
+        for i in range(note_idx, n_notes):
+            n = notes[i]
+            if n.start > tok.end + 0.35:
+                break
+            if n.end < tok.start - 0.35:
+                continue
+            overlap = max(0.0, min(n.end, tok.end) - max(n.start, tok.start))
+            dist = abs(n.start - tok.start) + 0.5 * abs(0.5 * (n.start + n.end) - tok_mid)
+            score = overlap * 3.0 - dist
+            if score > best_score:
+                best_score = score
+                best_i = i
+
+        if best_i >= 0:
+            if notes[best_i].lyric:
+                notes[best_i].lyric += tok.text
+            else:
+                notes[best_i].lyric = tok.text
+            note_idx = best_i + 1
 
 
 def f0_to_notes(
@@ -359,9 +446,10 @@ def f0_to_notes(
     vocal_audio: np.ndarray,
     sr: int,
     config: TranscriptionConfig,
+    lyric_tokens: Optional[List[LyricToken]] = None,
 ) -> Tuple[List[NoteEvent], dict]:
     """
-    Full vocal F0 -> NoteEvent list pipeline.
+    Full vocal F0 -> NoteEvent list pipeline, with optional aligned Chinese lyrics guidance.
     Returns (notes, metadata_dict).
     """
     n_frames = len(f0_hz)
@@ -408,16 +496,34 @@ def f0_to_notes(
         raw_runs.append((p, start_f, t))
 
     # 6. Merge tiny gaps between identical pitches (before onset splitting)
-    onset_frames = (
+    acoustic_onsets = (
         set(detect_vocal_onset_frames(vocal_audio, sr, n_frames, config.hop_sec, config.onset_sensitivity).tolist())
         if config.split_repeated_notes
         else set()
     )
+
+    # Add lyric-guided onset frames snapped to nearest local RMS dip within ±80ms
+    onset_frames = set(acoustic_onsets)
+    if config.split_repeated_notes and lyric_tokens:
+        snap_win = max(1, int(round(0.08 / config.hop_sec)))
+        for tok in lyric_tokens:
+            lf = int(round(tok.start / config.hop_sec))
+            if 0 < lf < n_frames - 1:
+                lo = max(0, lf - snap_win)
+                hi = min(n_frames, lf + snap_win + 1)
+                # Prefer an acoustic onset if one already exists nearby; else snap to local RMS valley
+                nearby = [o for o in acoustic_onsets if lo <= o < hi]
+                if nearby:
+                    best_f = min(nearby, key=lambda o: abs(o - lf))
+                else:
+                    best_f = lo + int(np.argmin(rms_db[lo:hi]))
+                onset_frames.add(best_f)
+
     max_gap_frames = int(round(config.max_merge_gap / config.hop_sec))
     merged_runs: List[Tuple[int, int, int]] = []
     for p, sf_i, ef_i in raw_runs:
         if merged_runs and merged_runs[-1][0] == p and (sf_i - merged_runs[-1][2]) <= max_gap_frames:
-            # Don't merge if there's an explicit vocal onset right at sf_i
+            # Don't merge if there's an explicit vocal/lyric onset right at sf_i
             has_onset = any(o in onset_frames for o in range(max(0, sf_i - 2), sf_i + 3))
             if not has_onset:
                 prev_p, prev_s, _ = merged_runs[-1]
@@ -425,7 +531,7 @@ def f0_to_notes(
                 continue
         merged_runs.append((p, sf_i, ef_i))
 
-    # 7. Split repeated notes on same pitch using vocal onset peaks
+    # 7. Split repeated notes on same pitch using vocal + lyric onset peaks
     min_frames = max(2, int(round(config.min_note_dur / config.hop_sec)))
     split_runs: List[Tuple[int, int, int]] = []
     for p, sf_i, ef_i in merged_runs:
@@ -435,7 +541,6 @@ def f0_to_notes(
                 if (sf_i + min_frames) <= o <= (ef_i - min_frames)
             )
             if internal_onsets:
-                # Require minimum spacing between consecutive splits
                 filtered_onsets = []
                 last_cut = sf_i
                 for o in internal_onsets:
@@ -470,6 +575,31 @@ def f0_to_notes(
             )
         )
 
+    # 8.5. Optional lyric-span noise/shout filtering & lyric attachment
+    filtered_by_lyrics = 0
+    if lyric_tokens:
+        if config.filter_outside_lyrics:
+            pad = max(0.05, float(config.lyric_pad_sec))
+            # Merge overlapping padded lyric intervals
+            spans = sorted((max(0.0, tok.start - pad), tok.end + pad) for tok in lyric_tokens)
+            merged_spans: List[Tuple[float, float]] = []
+            for s, e in spans:
+                if merged_spans and s <= merged_spans[-1][1]:
+                    merged_spans[-1] = (merged_spans[-1][0], max(merged_spans[-1][1], e))
+                else:
+                    merged_spans.append((s, e))
+
+            kept_notes = []
+            for n in notes:
+                mid = 0.5 * (n.start + n.end)
+                if any(s <= mid <= e for s, e in merged_spans):
+                    kept_notes.append(n)
+                else:
+                    filtered_by_lyrics += 1
+            notes = kept_notes
+
+        _attach_lyrics_to_notes(notes, lyric_tokens)
+
     # 9. Detect Key & Optional Soft Scale Snap
     tonic, mode, key_corr = detect_key(notes)
     if config.soft_scale_snap and notes:
@@ -485,6 +615,8 @@ def f0_to_notes(
         "cleaned_midi_curve": cleaned,
         "decoded_midi_curve": decoded,
         "note_count": len(notes),
+        "lyric_tokens_aligned": len(lyric_tokens) if lyric_tokens else 0,
+        "notes_filtered_outside_lyrics": filtered_by_lyrics,
     }
     return notes, meta
 
@@ -528,6 +660,7 @@ def quantize_notes(notes: List[NoteEvent], bpm: float, grid: str = "1/16") -> Li
                 end=round(qe, 4),
                 velocity=n.velocity,
                 raw_median_midi=n.raw_median_midi,
+                lyric=n.lyric,
             )
         )
 
@@ -565,7 +698,7 @@ def export_musicxml(
     key_mode: str,
     time_signature: str = "4/4",
 ) -> str:
-    """Build a clean MusicXML sheet music file using music21."""
+    """Build a clean MusicXML sheet music file using music21 (with optional Chinese lyrics)."""
     score = music21.stream.Score()
     score.insert(0, music21.metadata.Metadata())
     score.metadata.title = "Vocal Main Melody"
@@ -594,12 +727,29 @@ def export_musicxml(
         else:
             part.insert(0, music21.clef.TrebleClef())
 
+    # Snap offsets & durations to 1/16 quarterLength and strictly guarantee non-overlap
     beat_sec = 60.0 / bpm
+    ql_items = []
     for n in quantized_notes:
-        offset_ql = round((n.start / beat_sec) * 4.0) / 4.0  # quarter-length snapped to 1/16
+        offset_ql = max(0.0, round((n.start / beat_sec) * 4.0) / 4.0)
         dur_ql = max(0.25, round(((n.end - n.start) / beat_sec) * 4.0) / 4.0)
-        m_note = music21.note.Note(n.pitch)
+        ql_items.append([offset_ql, dur_ql, n.pitch, n.lyric])
+
+    for i in range(len(ql_items) - 1):
+        cur_end = ql_items[i][0] + ql_items[i][1]
+        next_start = ql_items[i + 1][0]
+        if cur_end > next_start:
+            # Trim current note if possible, otherwise nudge next note forward
+            if next_start - ql_items[i][0] >= 0.25:
+                ql_items[i][1] = next_start - ql_items[i][0]
+            else:
+                ql_items[i + 1][0] = cur_end
+
+    for offset_ql, dur_ql, pitch, lyric in ql_items:
+        m_note = music21.note.Note(pitch)
         m_note.quarterLength = dur_ql
+        if lyric:
+            m_note.lyric = lyric
         part.insert(offset_ql, m_note)
 
     part.makeRests(fillGaps=True, inPlace=True)
@@ -617,7 +767,7 @@ def format_jianpu_and_notes(
     key_mode: str,
     beats_per_bar: int = 4,
 ) -> str:
-    """Generate a human-readable bar-by-bar Note Name & Movable-Do Jianpu preview."""
+    """Generate a human-readable bar-by-bar Note Name, Movable-Do Jianpu, and optional Lyrics preview."""
     if not quantized_notes:
         return "（未偵測到人聲旋律音符，請試著調低能量門檻或確認音檔包含人聲。）"
 
@@ -626,9 +776,9 @@ def format_jianpu_and_notes(
 
     # For minor keys, movable-do reference often uses relative major (tonic + 3) so tonic is '6'
     do_pc = key_tonic if key_mode == "major" else (key_tonic + 3) % 12
-    # Choose reference octave around median vocal note
     med_pitch = int(round(np.median([n.pitch for n in quantized_notes])))
     base_do = ((med_pitch - do_pc) // 12) * 12 + do_pc
+    has_lyrics = any(n.lyric for n in quantized_notes)
 
     bars: dict[int, List[NoteEvent]] = {}
     for n in quantized_notes:
@@ -655,6 +805,9 @@ def format_jianpu_and_notes(
             jianpus.append(sym)
         lines.append(f"第 {bar_idx:02d} 小節 | 簡譜: {' '.join(jianpus)}")
         lines.append(f"         | 音名: {names}")
+        if has_lyrics:
+            lyr_str = " ".join(n.lyric if n.lyric else "·" for n in bar_notes)
+            lines.append(f"         | 歌詞: {lyr_str}")
 
     return "\n".join(lines)
 
