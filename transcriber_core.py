@@ -1068,3 +1068,108 @@ def plot_pitch_and_notes(
     fig.savefig(output_png)
     plt.close(fig)
     return output_png
+
+
+# ==============================================================================
+# 去除人聲／純伴奏＆卡拉OK混音與多格式匯出工具
+# ==============================================================================
+
+
+def ensure_stereo(audio: np.ndarray) -> np.ndarray:
+    """Normalize any 1D/2D audio array into (samples, 2) float32 stereo."""
+    arr = np.asarray(audio, dtype=np.float32)
+    if arr.ndim == 1:
+        return np.stack([arr, arr], axis=1)
+    if arr.shape[1] == 1:
+        return np.repeat(arr, 2, axis=1)
+    if arr.shape[1] > 2:
+        return arr[:, :2]
+    return arr
+
+
+def shift_pitch_stereo(audio_stereo: np.ndarray, sr: int, semitones: float) -> np.ndarray:
+    """Shift pitch of a stereo (samples, 2) float32 track by semitones (0 = lossless bypass)."""
+    if abs(float(semitones)) < 1e-4:
+        return audio_stereo
+    st = ensure_stereo(audio_stereo)
+    left = librosa.effects.pitch_shift(st[:, 0], sr=sr, n_steps=float(semitones))
+    right = librosa.effects.pitch_shift(st[:, 1], sr=sr, n_steps=float(semitones))
+    n_len = min(len(left), len(right))
+    return np.stack([left[:n_len], right[:n_len]], axis=1).astype(np.float32)
+
+
+def mix_instrumental_and_backing(
+    inst_path: str,
+    backing_path: Optional[str] = None,
+    backing_gain: float = 1.0,
+    key_shift: float = 0.0,
+) -> Tuple[np.ndarray, int]:
+    """
+    Build either:
+    - Pure Instrumental (when backing_path is None or backing_gain <= 0)
+    - Karaoke track (Pure Instrumental + backing_gain * Backing Vocals)
+    with optional stereo pitch shift (±6 semitones) and soft peak safety limiting.
+    """
+    inst_data, sr = sf.read(inst_path, dtype="float32", always_2d=True)
+    mixed = ensure_stereo(inst_data)
+
+    if backing_path and float(backing_gain) > 0.0:
+        back_data, b_sr = sf.read(backing_path, dtype="float32", always_2d=True)
+        back = ensure_stereo(back_data)
+        if b_sr != sr:
+            b_l = librosa.resample(back[:, 0], orig_sr=b_sr, target_sr=sr)
+            b_r = librosa.resample(back[:, 1], orig_sr=b_sr, target_sr=sr)
+            back = np.stack([b_l, b_r], axis=1).astype(np.float32)
+        n_len = max(len(mixed), len(back))
+        if len(mixed) < n_len:
+            mixed = np.pad(mixed, ((0, n_len - len(mixed)), (0, 0)))
+        if len(back) < n_len:
+            back = np.pad(back, ((0, n_len - len(back)), (0, 0)))
+        mixed = mixed + (float(backing_gain) * back)
+
+    if abs(float(key_shift)) >= 1e-4:
+        mixed = shift_pitch_stereo(mixed, sr, float(key_shift))
+
+    peak = float(np.max(np.abs(mixed))) if mixed.size > 0 else 0.0
+    if peak > 0.98:
+        mixed = mixed * (0.97 / peak)
+    return mixed.astype(np.float32), int(sr)
+
+
+def export_audio_file(
+    audio_stereo: np.ndarray,
+    sr: int,
+    base_path_no_ext: str,
+    fmt: str = "WAV",
+) -> str:
+    """
+    Export stereo audio to WAV (16-bit PCM), FLAC (lossless), or MP3 (320kbps via ffmpeg).
+    Falls back to WAV if MP3 requested when ffmpeg is unavailable.
+    """
+    import shutil as _shutil
+    import subprocess as _subprocess
+
+    fmt_u = (fmt or "WAV").strip().upper()
+    st = ensure_stereo(audio_stereo)
+
+    if fmt_u == "FLAC":
+        out_path = f"{base_path_no_ext}.flac"
+        sf.write(out_path, st, sr, format="FLAC")
+        return out_path
+
+    wav_path = f"{base_path_no_ext}.wav"
+    sf.write(wav_path, st, sr, subtype="PCM_16")
+
+    if fmt_u == "MP3" and _shutil.which("ffmpeg"):
+        mp3_path = f"{base_path_no_ext}.mp3"
+        try:
+            _subprocess.run(
+                ["ffmpeg", "-y", "-loglevel", "error", "-i", wav_path, "-b:a", "320k", mp3_path],
+                check=True,
+            )
+            return mp3_path
+        except Exception:
+            return wav_path
+
+    return wav_path
+

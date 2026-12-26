@@ -30,23 +30,25 @@ def build_notebook():
     base_dir = Path(__file__).parent
     core_code = (base_dir / "transcriber_core.py").read_text(encoding="utf-8")
 
-    md_intro = """# 🎤 高精度中文人聲主旋律採譜工具（Google Colab 免費 GPU 版）
+    md_intro = """# 🎤 高精度中文人聲採譜 ＆ 去除人聲工具（Google Colab 免費 GPU 版）
 
-這個工具專為**人聲主旋律採譜（特別針對中文歌、和聲與喊叫優化）**設計，透過五階段管線大幅改善一般免費採譜網站「音不準、和聲干擾、抖音亂跳、殘響拖音、同音黏在一起」的問題：
+這個工具整合了兩大音樂實用功能，共用目前開源最強的 **BS-RoFormer + Mel-Band RoFormer** 模型，可在免費 T4 GPU 上快速執行：
 
-1. **BS-RoFormer 人聲分離**：高分離度剝離伴奏干擾。
-2. **Mel-Band RoFormer 主唱／和聲分離（Karaoke 模型）**：把副歌和聲與背景喊叫剝離，只保留**純主唱**！
-3. **Mel-Band RoFormer 去殘響（De-Reverb）**：消除錄音室 Echo / Reverb 尾巴，讓起收音更俐落。
-4. **TorchFCPE 專精歌聲高精音高提取 ＋ 可調喊叫過濾門檻**：專為歌聲設計的 F0 模型，可自動忽略無固定音高的喊叫／唸白。
-5. **中文歌詞對齊輔助（選填）＋ 樂理後處理引擎**：
-   - 貼上中文歌詞（支援繁／簡體與 LRC 歌詞），自動對齊每個字的時間，**精準切分同音重複字、濾掉間奏／喊叫雜音，並直接把歌詞寫進 MusicXML 五線譜！**
-   - 內建自動調音基準校正（修正非 A4=440Hz）、Viterbi 抖音平滑、調性偵測與雙軌疊加試聽。
+### 功能 1：🎤 人聲主旋律採譜（專為中文歌、和聲與喊叫優化）
+- **BS-RoFormer 人聲分離 ＋ Karaoke 去和聲（只留主唱）＋ De-Reverb 去殘響**
+- **TorchFCPE 歌聲高精音高提取 ＋ 喊叫過濾門檻**
+- **中文歌詞對齊輔助（選填）**：支援一般模式與 **🎯 一字一音模式**，自動濾掉非歌詞區雜音並把歌詞直接寫進 MusicXML 五線譜。
+
+### 功能 2：🎵 去除人聲（純伴奏 ＆ 卡拉 OK 伴奏製作）
+- **純樂器伴奏**：完全去除主唱與所有和聲，輸出乾淨純伴奏。
+- **卡拉 OK 伴奏**：只去除主唱、**保留副歌和聲**（還可自由調整和聲音量比例！）。
+- 支援 **升降 Key（±6 半音）** 與 **WAV / MP3 320kbps / FLAC 無損** 格式下載，同時附上純主唱與純和聲分軌。
 
 ### 🚀 使用前必做步驟
-1. 點選上方選單：**執行階段 → 變更執行階段類型 → 硬體加速器選 `T4 GPU` → 儲存**。
-2. 依序執行下方 **3 個程式碼區塊**（第一次安裝與下載模型約需 2～3 分鐘）。
-3. 執行第 3 格後，點擊產生的 **`https://xxxx.gradio.live`** 連結即可使用網頁介面！
-4. **省額度提醒**：採譜完成、下載完檔案後，記得點右上角 **「中斷連線並刪除執行階段」** 釋放免費 GPU 配額。
+1. 點選上方選單：**`Runtime` → `Change runtime type` → 硬體加速器選 `T4 GPU` → `Save`**。
+2. 直接按 **`Runtime` → `Run all`**（第一次約 1～2 分鐘裝套件）。
+3. 滑到步驟 3，點擊產生的 **`https://xxxx.gradio.live`** 連結即可使用！
+4. **省額度提醒**：用完後點 **`Runtime` → `Disconnect and delete runtime`** 釋放免費 GPU 配額。
 """
 
     cell_install = """# @title 步驟 1：安裝所需套件與檢查 GPU（約 1~2 分鐘）
@@ -59,7 +61,7 @@ if has_gpu:
     print(f"✅ 已連線 GPU：{torch.cuda.get_device_name(0)}")
     sep_pkg = "audio-separator[gpu]"
 else:
-    print("⚠️ 目前為 CPU 模式（仍可執行，但速度會慢很多）。建議到「執行階段 → 變更執行階段類型」切換為 T4 GPU。")
+    print("⚠️ 目前為 CPU 模式（仍可執行，但速度會慢很多）。建議到「Runtime → Change runtime type」切換為 T4 GPU。")
     sep_pkg = "audio-separator[cpu]"
 
 packages = [
@@ -81,7 +83,7 @@ print("✅ 所有套件安裝完成！請繼續執行步驟 2。")
 """
 
     cell_core = (
-        "# @title 步驟 2：載入高精度人聲採譜核心引擎（含去和聲＋中文歌詞對齊）\n"
+        "# @title 步驟 2：載入人聲採譜與去除人聲核心引擎\n"
         + core_code
         + """
 
@@ -108,6 +110,7 @@ _FCPE_DEVICE = None
 _WHISPER_ALIGN_MODELS = {}  # model_size -> stable_whisper model
 _SEPARATION_CACHE = {}      # (sha256, do_sep, do_karaoke, do_dereverb) -> (bpm, clean_vocal_wav)
 _LYRICS_CACHE = {}          # (vocal_path, lyrics_hash, whisper_size) -> List[LyricToken]
+_REMOVAL_CACHE = {}         # sha256 -> {"inst": path, "all_vocals": path, "lead": path|None, "backing": path|None}
 
 
 def _file_sha256(path: str) -> str:
@@ -530,11 +533,187 @@ def run_vocal_transcription_pipeline(
         xml_path,
     )
 
-print("✅ 採譜核心引擎（含去和聲＋中文歌詞對齊＋一字一音模式）載入完成！請繼續執行步驟 3 啟動網頁介面。")
+def run_vocal_removal_pipeline(
+    audio_path: str,
+    mode: str = "純伴奏 ＋ 卡拉OK 都輸出（推薦）",
+    backing_volume: float = 1.0,
+    key_shift: int = 0,
+    output_format: str = "WAV",
+    progress=None,
+):
+    \"\"\"
+    High-precision vocal removal & Karaoke studio:
+    1. BS-RoFormer splits full mix -> Pure Instrumental + All Vocals
+    2. Mel-Band RoFormer Karaoke splits All Vocals -> Lead Vocals + Backing Vocals
+    3. Mixes Pure Instrumental (+ adjustable Backing Vocals for Karaoke) with optional ±6 semitone key shift
+       and exports WAV / MP3 320kbps / FLAC.
+    \"\"\"
+    if not audio_path or not os.path.exists(audio_path):
+        raise ValueError("請先上傳一個音檔（MP3 / WAV / FLAC / M4A / OGG）！")
+
+    need_pure = mode != "只輸出卡拉OK（去主唱、保留和聲）"
+    need_karaoke = mode != "只輸出純伴奏（完全去人聲，最快）"
+
+    work_dir = tempfile.mkdtemp(prefix="vocal_remove_")
+    base_name = Path(audio_path).stem
+    file_hash = _file_sha256(audio_path)
+    cache_entry = _REMOVAL_CACHE.get(file_hash)
+    cache_dir = os.path.join("/content/removal_cache", file_hash[:12])
+    os.makedirs(cache_dir, exist_ok=True)
+
+    from audio_separator.separator import Separator
+
+    # Stage 1: BS-RoFormer -> Pure Instrumental + All Vocals
+    if (
+        cache_entry
+        and cache_entry.get("inst")
+        and os.path.exists(cache_entry["inst"])
+        and cache_entry.get("all_vocals")
+        and os.path.exists(cache_entry["all_vocals"])
+    ):
+        inst_wav = cache_entry["inst"]
+        all_vocals_wav = cache_entry["all_vocals"]
+        if progress:
+            progress(0.40, desc="命中純伴奏分離快取...")
+    else:
+        if progress:
+            progress(0.10, desc="步驟 1/2：用 BS-RoFormer 分離純樂器伴奏與人聲（首次會下載模型）...")
+        s1_dir = os.path.join(work_dir, "s1_bsroformer")
+        os.makedirs(s1_dir, exist_ok=True)
+        sep1 = Separator(
+            model_file_dir=MODEL_DIR,
+            output_dir=s1_dir,
+            output_format="WAV",
+        )
+        sep1.load_model(model_filename=VOCAL_SEP_MODEL)
+        out1 = _resolve_sep_paths(sep1.separate(audio_path), s1_dir)
+        inst_src = _pick_stem(out1, ["(instrumental)", "instrumental", "no_vocals"])
+        voc_src = _pick_stem(out1, ["(vocals)", "vocals"])
+        if not inst_src or not voc_src:
+            raise RuntimeError("BS-RoFormer 分離未產生完整伴奏與人聲檔，請確認輸入音檔正常。")
+
+        inst_wav = os.path.join(cache_dir, "pure_instrumental.wav")
+        all_vocals_wav = os.path.join(cache_dir, "all_vocals.wav")
+        shutil.copy2(inst_src, inst_wav)
+        shutil.copy2(voc_src, all_vocals_wav)
+        cache_entry = {"inst": inst_wav, "all_vocals": all_vocals_wav, "lead": None, "backing": None}
+        _REMOVAL_CACHE[file_hash] = cache_entry
+
+        del sep1
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    # Stage 2: Mel-Band RoFormer Karaoke on All Vocals -> Lead Vocals + Backing Vocals
+    lead_wav = cache_entry.get("lead")
+    backing_wav = cache_entry.get("backing")
+    if need_karaoke:
+        if lead_wav and os.path.exists(lead_wav) and backing_wav and os.path.exists(backing_wav):
+            if progress:
+                progress(0.75, desc="命中主唱／和聲分離快取，直接混音匯出...")
+        else:
+            if progress:
+                progress(0.50, desc="步驟 2/2：用 Karaoke 模型拆開主唱與副歌和聲（保留和聲用）...")
+            s2_dir = os.path.join(work_dir, "s2_karaoke")
+            os.makedirs(s2_dir, exist_ok=True)
+            sep2 = Separator(
+                model_file_dir=MODEL_DIR,
+                output_dir=s2_dir,
+                output_format="WAV",
+            )
+            sep2.load_model(model_filename=KARAOKE_MODEL)
+            out2 = _resolve_sep_paths(sep2.separate(all_vocals_wav), s2_dir)
+            lead_src = _pick_stem(out2, ["(vocals)", "lead", "vocals"])
+            back_src = _pick_stem(out2, ["(instrumental)", "backing", "instrumental"])
+            if lead_src:
+                lead_wav = os.path.join(cache_dir, "lead_vocals.wav")
+                shutil.copy2(lead_src, lead_wav)
+                cache_entry["lead"] = lead_wav
+            if back_src:
+                backing_wav = os.path.join(cache_dir, "backing_vocals.wav")
+                shutil.copy2(back_src, backing_wav)
+                cache_entry["backing"] = backing_wav
+
+            del sep2
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+    # Stage 3: Mix, optional pitch shift (±6 semitones), and export in WAV / MP3 / FLAC
+    if progress:
+        progress(0.85, desc=f"正在混音並匯出 {output_format} 音檔...")
+
+    out_dir = os.path.join(work_dir, "outputs")
+    os.makedirs(out_dir, exist_ok=True)
+    key_tag = f"_key{int(key_shift):+d}" if int(key_shift) != 0 else ""
+
+    pure_out_path = None
+    if need_pure:
+        pure_audio, pure_sr = mix_instrumental_and_backing(
+            inst_wav, backing_path=None, backing_gain=0.0, key_shift=float(key_shift)
+        )
+        pure_out_path = export_audio_file(
+            pure_audio, pure_sr, os.path.join(out_dir, f"{base_name}_純伴奏{key_tag}"), fmt=output_format
+        )
+
+    karaoke_out_path = None
+    if need_karaoke:
+        kar_audio, kar_sr = mix_instrumental_and_backing(
+            inst_wav, backing_path=backing_wav, backing_gain=float(backing_volume), key_shift=float(key_shift)
+        )
+        vol_tag = f"_和聲{int(round(backing_volume * 100))}pct"
+        karaoke_out_path = export_audio_file(
+            kar_audio, kar_sr, os.path.join(out_dir, f"{base_name}_卡拉OK{vol_tag}{key_tag}"), fmt=output_format
+        )
+
+    # Export clean vocal stems (pure lead if karaoke ran, else full vocals) + backing vocals
+    vocal_src_for_out = lead_wav if (lead_wav and os.path.exists(lead_wav)) else all_vocals_wav
+    voc_audio, voc_sr = mix_instrumental_and_backing(
+        vocal_src_for_out, backing_path=None, backing_gain=0.0, key_shift=float(key_shift)
+    )
+    voc_label = "純主唱" if (lead_wav and os.path.exists(lead_wav)) else "完整人聲"
+    vocal_out_path = export_audio_file(
+        voc_audio, voc_sr, os.path.join(out_dir, f"{base_name}_{voc_label}{key_tag}"), fmt=output_format
+    )
+
+    backing_out_path = None
+    if backing_wav and os.path.exists(backing_wav):
+        bk_audio, bk_sr = mix_instrumental_and_backing(
+            backing_wav, backing_path=None, backing_gain=0.0, key_shift=float(key_shift)
+        )
+        backing_out_path = export_audio_file(
+            bk_audio, bk_sr, os.path.join(out_dir, f"{base_name}_純和聲{key_tag}"), fmt=output_format
+        )
+
+    key_desc = "原調（0 半音）" if int(key_shift) == 0 else f"{int(key_shift):+d} 半音"
+    summary = (
+        f"### ✅ 去除人聲完成！\\n"
+        f"- **輸出模式**：`{mode}`\\n"
+        f"- **卡拉 OK 和聲音量**：`{int(round(backing_volume * 100))}%`\\n"
+        f"- **升降 Key**：`{key_desc}` ｜ **檔案格式**：`{output_format}`\\n\\n"
+        f"> 💡 **省時小技巧**：同一首歌已快取分離結果！如果你想微調「和聲音量比例」、試試「降 2 個 Key」、或換成 `MP3 / FLAC` 下載，直接改左側設定再按一次，只要 **2～3 秒** 就會重新混出新版本！"
+    )
+
+    if progress:
+        progress(1.0, desc="完成！")
+
+    return (
+        summary,
+        pure_out_path,
+        karaoke_out_path,
+        vocal_out_path,
+        backing_out_path,
+        pure_out_path,
+        karaoke_out_path,
+        vocal_out_path,
+    )
+
+
+print("✅ 人聲採譜 ＋ 去除人聲核心引擎載入完成！請繼續執行步驟 3 啟動網頁介面。")
 """
     )
 
-    cell_ui = """# @title 步驟 3：啟動 Gradio 網頁採譜介面（點擊產生的 gradio.live 連結使用）
+    cell_ui = """# @title 步驟 3：啟動 Gradio 網頁介面（點擊產生的 gradio.live 連結使用）
 import inspect
 import gradio as gr
 
@@ -589,148 +768,240 @@ def ui_transcribe(
     )
 
 
+def ui_remove_vocals(
+    audio_file,
+    mode,
+    backing_volume,
+    key_shift,
+    output_format,
+    progress=gr.Progress(),
+):
+    return run_vocal_removal_pipeline(
+        audio_path=audio_file,
+        mode=mode,
+        backing_volume=backing_volume,
+        key_shift=key_shift,
+        output_format=output_format,
+        progress=progress,
+    )
+
+
 # Gradio 5 & 6 compatible theme placement
 _launch_params = inspect.signature(gr.Blocks.launch).parameters
 _theme_in_launch = "theme" in _launch_params
-_blocks_kwargs = {"title": "高精度中文人聲主旋律採譜工具"}
+_blocks_kwargs = {"title": "高精度中文人聲採譜 ＆ 去除人聲工具"}
 if not _theme_in_launch:
     _blocks_kwargs["theme"] = gr.themes.Soft()
 
 with gr.Blocks(**_blocks_kwargs) as demo:
     gr.Markdown(
         \"\"\"
-        # 🎤 高精度中文人聲主旋律採譜工具
-        **BS-RoFormer 人聲分離 ＋ Karaoke 去和聲（只留主唱）＋ De-Reverb 去殘響 ＋ TorchFCPE ＋ 中文歌詞對齊（支援一字一音）**
+        # 🎤 高精度人聲採譜 ＆ 🎵 去除人聲工具
+        上方切換分頁即可使用 **「人聲主旋律採譜」** 或 **「去除人聲（純伴奏 ＆ 卡拉 OK 製作）」**！
         \"\"\"
     )
 
-    with gr.Row():
-        with gr.Column(scale=4):
-            audio_in = gr.Audio(label="1. 上傳歌曲或清唱音檔（MP3 / WAV / FLAC / M4A）", type="filepath")
-
-            gr.Markdown("### 2. 人聲淨化（解決伴奏、和聲與殘響干擾）")
-            do_separate = gr.Checkbox(value=True, label="分離人聲（BS-RoFormer）— 純清唱檔可取消")
-            do_karaoke = gr.Checkbox(value=True, label="去除和聲與背景喊叫，只留主唱（Karaoke 模型｜強烈建議開啟）")
-            do_dereverb = gr.Checkbox(value=True, label="去除殘響／回音（De-Reverb）— 讓收尾音更俐落")
-
-            gr.Markdown("### 3. 中文歌詞輔助（選填：一字一音、強化同音切分、濾掉喊叫雜音、帶歌詞五線譜）")
-            lyrics_in = gr.Textbox(
-                label="貼上中文歌詞（留空代表不使用；支援一般文字或 LRC 歌詞，會自動去除標點與時間標記）",
-                placeholder="例如：\\n一閃一閃亮晶晶\\n滿天都是小星星\\n...",
-                lines=6,
-            )
-            one_note_per_lyric = gr.Checkbox(
-                value=False,
-                label="🎯 一字一音模式（嚴格 1 個中文字只對 1 顆主音，大幅減少碎音｜需貼歌詞，建議搭 medium 模型）",
-            )
+    with gr.Tabs():
+        # ==================== 分頁 1：人聲主旋律採譜 ====================
+        with gr.Tab("🎤 人聲主旋律採譜"):
             with gr.Row():
-                whisper_size = gr.Dropdown(
-                    ["small", "medium"],
-                    value="small",
-                    label="歌詞對齊模型（small 快 / medium 中文更準）",
-                )
-                filter_outside_lyrics = gr.Checkbox(
-                    value=True,
-                    label="自動濾掉非歌詞區的喊叫／間奏雜音",
-                )
+                with gr.Column(scale=4):
+                    audio_in = gr.Audio(label="1. 上傳歌曲或清唱音檔（MP3 / WAV / FLAC / M4A）", type="filepath")
 
-            gr.Markdown("### 4. 音準校正設定")
-            auto_tune = gr.Checkbox(value=True, label="自動校正調音偏移（修正非 A4=440Hz 的歌曲）")
-            soft_scale_snap = gr.Checkbox(
-                value=False,
-                label="溫和調性輔助校正（只微調半音邊界的游移音，保留刻意變化音）",
+                    gr.Markdown("### 2. 人聲淨化（解決伴奏、和聲與殘響干擾）")
+                    do_separate = gr.Checkbox(value=True, label="分離人聲（BS-RoFormer）— 純清唱檔可取消")
+                    do_karaoke = gr.Checkbox(value=True, label="去除和聲與背景喊叫，只留主唱（Karaoke 模型｜強烈建議開啟）")
+                    do_dereverb = gr.Checkbox(value=True, label="去除殘響／回音（De-Reverb）— 讓收尾音更俐落")
+
+                    gr.Markdown("### 3. 中文歌詞輔助（選填：一字一音、強化同音切分、濾掉喊叫雜音、帶歌詞五線譜）")
+                    lyrics_in = gr.Textbox(
+                        label="貼上中文歌詞（留空代表不使用；支援一般文字或 LRC 歌詞，會自動去除標點與時間標記）",
+                        placeholder="例如：\\n一閃一閃亮晶晶\\n滿天都是小星星\\n...",
+                        lines=6,
+                    )
+                    one_note_per_lyric = gr.Checkbox(
+                        value=False,
+                        label="🎯 一字一音模式（嚴格 1 個中文字只對 1 顆主音，大幅減少碎音｜需貼歌詞，建議搭 medium 模型）",
+                    )
+                    with gr.Row():
+                        whisper_size = gr.Dropdown(
+                            ["small", "medium"],
+                            value="small",
+                            label="歌詞對齊模型（small 快 / medium 中文更準）",
+                        )
+                        filter_outside_lyrics = gr.Checkbox(
+                            value=True,
+                            label="自動濾掉非歌詞區的喊叫／間奏雜音",
+                        )
+
+                    gr.Markdown("### 4. 音準校正設定")
+                    auto_tune = gr.Checkbox(value=True, label="自動校正調音偏移（修正非 A4=440Hz 的歌曲）")
+                    soft_scale_snap = gr.Checkbox(
+                        value=False,
+                        label="溫和調性輔助校正（只微調半音邊界的游移音，保留刻意變化音）",
+                    )
+                    fcpe_threshold = gr.Slider(
+                        0.004, 0.08, value=0.01, step=0.002,
+                        label="喊叫／唸白過濾門檻（預設 0.01；若喊叫段常冒出亂音，可調高到 0.02～0.05）",
+                    )
+
+                    with gr.Accordion("⚙️ 進階微調（抖音平滑、切分、BPM 與拍號）", open=False):
+                        vibrato_smoothing = gr.Slider(
+                            1.0, 8.0, value=3.5, step=0.5,
+                            label="抖音平滑強度（越高越不易因抖音跳音；快速轉音多的歌可調低至 2.0～2.5）",
+                        )
+                        split_repeated_notes = gr.Checkbox(value=True, label="啟用同音重複切分（切開同一個音連唱多字）")
+                        onset_sensitivity = gr.Slider(
+                            0.1, 0.95, value=0.55, step=0.05,
+                            label="同音切分靈敏度（越高切得越細；覺得碎音太多就調低）",
+                        )
+                        energy_gate_db = gr.Slider(
+                            -55, -20, value=-38, step=1,
+                            label="靜音／氣音過濾門檻 (dB)（覺得漏抓小聲尾音就往左調，雜訊多就往右調）",
+                        )
+                        min_note_dur = gr.Slider(
+                            0.04, 0.20, value=0.08, step=0.01,
+                            label="最短音符長度（秒，過濾滑音碎音）",
+                        )
+                        with gr.Row():
+                            f0_min = gr.Number(value=80, label="人聲最低頻率 (Hz, ~E2)")
+                            f0_max = gr.Number(value=1050, label="人聲最高頻率 (Hz, ~C6)")
+                        with gr.Row():
+                            manual_bpm = gr.Number(value=0, label="手動 BPM（填 0 代表自動偵測）")
+                            quantize_grid = gr.Dropdown(["1/16", "1/8", "none"], value="1/16", label="節拍量化格線")
+                            time_signature = gr.Dropdown(["4/4", "3/4", "6/8", "2/4"], value="4/4", label="拍號")
+
+                    run_btn = gr.Button("🚀 開始高精度採譜", variant="primary", size="lg")
+
+                with gr.Column(scale=6):
+                    summary_out = gr.Markdown("### 等待上傳音檔...")
+
+                    gr.Markdown("### 🎧 試聽檢查（先聽疊加對照最準！）")
+                    compare_audio = gr.Audio(label="① 原主唱 ＋ 採譜旋律疊加對照（立刻聽出音準是否貼合）", type="filepath")
+                    with gr.Row():
+                        melody_audio = gr.Audio(label="② 純採譜旋律試聽（電鋼琴音色）", type="filepath")
+                        vocal_audio = gr.Audio(label="③ 淨化後的純主唱（檢查和聲是否除乾淨）", type="filepath")
+
+                    gr.Markdown("### 📥 下載樂譜與 MIDI 檔案")
+                    with gr.Row():
+                        mid_quant_file = gr.File(label="MIDI（拍點量化版｜推薦匯入 MuseScore）")
+                        mid_raw_file = gr.File(label="MIDI（原始唱腔時值版）")
+                        xml_file = gr.File(label="MusicXML 五線譜（有填歌詞會直接帶歌詞！）")
+
+                    with gr.Tabs():
+                        with gr.Tab("📊 音高曲線 vs 採譜音符對照圖"):
+                            plot_out = gr.Image(label="藍線 = 校正後人聲音高曲線｜橘塊 = 採譜輸出音符", type="filepath")
+                        with gr.Tab("📝 首調簡譜 / 音名 / 歌詞預覽"):
+                            jianpu_out = gr.Textbox(label="逐小節簡譜、音名與歌詞", lines=16, interactive=False)
+
+            run_btn.click(
+                fn=ui_transcribe,
+                inputs=[
+                    audio_in,
+                    lyrics_in,
+                    whisper_size,
+                    filter_outside_lyrics,
+                    one_note_per_lyric,
+                    do_separate,
+                    do_karaoke,
+                    do_dereverb,
+                    auto_tune,
+                    soft_scale_snap,
+                    fcpe_threshold,
+                    vibrato_smoothing,
+                    split_repeated_notes,
+                    onset_sensitivity,
+                    energy_gate_db,
+                    min_note_dur,
+                    f0_min,
+                    f0_max,
+                    manual_bpm,
+                    quantize_grid,
+                    time_signature,
+                ],
+                outputs=[
+                    summary_out,
+                    compare_audio,
+                    melody_audio,
+                    vocal_audio,
+                    plot_out,
+                    jianpu_out,
+                    mid_quant_file,
+                    mid_raw_file,
+                    xml_file,
+                ],
             )
-            fcpe_threshold = gr.Slider(
-                0.004, 0.08, value=0.01, step=0.002,
-                label="喊叫／唸白過濾門檻（預設 0.01；若喊叫段常冒出亂音，可調高到 0.02～0.05）",
+
+        # ==================== 分頁 2：去除人聲（純伴奏 ＆ 卡拉 OK 製作） ====================
+        with gr.Tab("🎵 去除人聲（純伴奏 ＆ 卡拉 OK）"):
+            with gr.Row():
+                with gr.Column(scale=4):
+                    rem_audio_in = gr.Audio(label="1. 上傳原始歌曲（MP3 / WAV / FLAC / M4A）", type="filepath")
+
+                    rem_mode = gr.Radio(
+                        choices=[
+                            "純伴奏 ＋ 卡拉OK 都輸出（推薦）",
+                            "只輸出純伴奏（完全去人聲，最快）",
+                            "只輸出卡拉OK（去主唱、保留和聲）",
+                        ],
+                        value="純伴奏 ＋ 卡拉OK 都輸出（推薦）",
+                        label="2. 選擇輸出模式",
+                    )
+
+                    rem_backing_vol = gr.Slider(
+                        0.0, 1.5, value=1.0, step=0.05,
+                        label="卡拉 OK 和聲音量比例（1.0 = 原和聲大小；調成 0.6～0.8 自己唱會更突出）",
+                    )
+
+                    with gr.Row():
+                        rem_key_shift = gr.Slider(
+                            -6, 6, value=0, step=1,
+                            label="升降 Key（半音，0 = 原調無損）",
+                        )
+                        rem_format = gr.Dropdown(
+                            ["WAV", "MP3", "FLAC"],
+                            value="WAV",
+                            label="下載音檔格式（MP3 為 320kbps）",
+                        )
+
+                    rem_run_btn = gr.Button("🚀 開始去除人聲", variant="primary", size="lg")
+
+                with gr.Column(scale=6):
+                    rem_summary_out = gr.Markdown("### 上傳歌曲後按「開始去除人聲」即可製作純伴奏與卡拉 OK 伴奏！")
+
+                    gr.Markdown("### 🎧 線上試聽")
+                    rem_pure_audio = gr.Audio(label="🎹 純樂器伴奏（完全去除主唱與和聲）", type="filepath")
+                    rem_karaoke_audio = gr.Audio(label="🎤 卡拉 OK 伴奏（去除主唱、保留副歌和聲）", type="filepath")
+                    with gr.Row():
+                        rem_vocal_audio = gr.Audio(label="🗣️ 分離人聲（純主唱／完整人聲）", type="filepath")
+                        rem_backing_audio = gr.Audio(label="🎶 純和聲軌（Backing Vocals）", type="filepath")
+
+                    gr.Markdown("### 📥 一鍵下載音檔")
+                    with gr.Row():
+                        rem_pure_file = gr.File(label="下載：純伴奏")
+                        rem_karaoke_file = gr.File(label="下載：卡拉 OK 伴奏")
+                        rem_vocal_file = gr.File(label="下載：分離人聲")
+
+            rem_run_btn.click(
+                fn=ui_remove_vocals,
+                inputs=[
+                    rem_audio_in,
+                    rem_mode,
+                    rem_backing_vol,
+                    rem_key_shift,
+                    rem_format,
+                ],
+                outputs=[
+                    rem_summary_out,
+                    rem_pure_audio,
+                    rem_karaoke_audio,
+                    rem_vocal_audio,
+                    rem_backing_audio,
+                    rem_pure_file,
+                    rem_karaoke_file,
+                    rem_vocal_file,
+                ],
             )
-
-            with gr.Accordion("⚙️ 進階微調（抖音平滑、切分、BPM 與拍號）", open=False):
-                vibrato_smoothing = gr.Slider(
-                    1.0, 8.0, value=3.5, step=0.5,
-                    label="抖音平滑強度（越高越不易因抖音跳音；快速轉音多的歌可調低至 2.0～2.5）",
-                )
-                split_repeated_notes = gr.Checkbox(value=True, label="啟用同音重複切分（切開同一個音連唱多字）")
-                onset_sensitivity = gr.Slider(
-                    0.1, 0.95, value=0.55, step=0.05,
-                    label="同音切分靈敏度（越高切得越細；覺得碎音太多就調低）",
-                )
-                energy_gate_db = gr.Slider(
-                    -55, -20, value=-38, step=1,
-                    label="靜音／氣音過濾門檻 (dB)（覺得漏抓小聲尾音就往左調，雜訊多就往右調）",
-                )
-                min_note_dur = gr.Slider(
-                    0.04, 0.20, value=0.08, step=0.01,
-                    label="最短音符長度（秒，過濾滑音碎音）",
-                )
-                with gr.Row():
-                    f0_min = gr.Number(value=80, label="人聲最低頻率 (Hz, ~E2)")
-                    f0_max = gr.Number(value=1050, label="人聲最高頻率 (Hz, ~C6)")
-                with gr.Row():
-                    manual_bpm = gr.Number(value=0, label="手動 BPM（填 0 代表自動偵測）")
-                    quantize_grid = gr.Dropdown(["1/16", "1/8", "none"], value="1/16", label="節拍量化格線")
-                    time_signature = gr.Dropdown(["4/4", "3/4", "6/8", "2/4"], value="4/4", label="拍號")
-
-            run_btn = gr.Button("🚀 開始高精度採譜", variant="primary", size="lg")
-
-        with gr.Column(scale=6):
-            summary_out = gr.Markdown("### 等待上傳音檔...")
-
-            gr.Markdown("### 🎧 試聽檢查（先聽疊加對照最準！）")
-            compare_audio = gr.Audio(label="① 原主唱 ＋ 採譜旋律疊加對照（立刻聽出音準是否貼合）", type="filepath")
-            with gr.Row():
-                melody_audio = gr.Audio(label="② 純採譜旋律試聽（電鋼琴音色）", type="filepath")
-                vocal_audio = gr.Audio(label="③ 淨化後的純主唱（檢查和聲是否除乾淨）", type="filepath")
-
-            gr.Markdown("### 📥 下載樂譜與 MIDI 檔案")
-            with gr.Row():
-                mid_quant_file = gr.File(label="MIDI（拍點量化版｜推薦匯入 MuseScore）")
-                mid_raw_file = gr.File(label="MIDI（原始唱腔時值版）")
-                xml_file = gr.File(label="MusicXML 五線譜（有填歌詞會直接帶歌詞！）")
-
-            with gr.Tabs():
-                with gr.Tab("📊 音高曲線 vs 採譜音符對照圖"):
-                    plot_out = gr.Image(label="藍線 = 校正後人聲音高曲線｜橘塊 = 採譜輸出音符", type="filepath")
-                with gr.Tab("📝 首調簡譜 / 音名 / 歌詞預覽"):
-                    jianpu_out = gr.Textbox(label="逐小節簡譜、音名與歌詞", lines=16, interactive=False)
-
-    run_btn.click(
-        fn=ui_transcribe,
-        inputs=[
-            audio_in,
-            lyrics_in,
-            whisper_size,
-            filter_outside_lyrics,
-            one_note_per_lyric,
-            do_separate,
-            do_karaoke,
-            do_dereverb,
-            auto_tune,
-            soft_scale_snap,
-            fcpe_threshold,
-            vibrato_smoothing,
-            split_repeated_notes,
-            onset_sensitivity,
-            energy_gate_db,
-            min_note_dur,
-            f0_min,
-            f0_max,
-            manual_bpm,
-            quantize_grid,
-            time_signature,
-        ],
-        outputs=[
-            summary_out,
-            compare_audio,
-            melody_audio,
-            vocal_audio,
-            plot_out,
-            jianpu_out,
-            mid_quant_file,
-            mid_raw_file,
-            xml_file,
-        ],
-    )
 
 _launch_kwargs = {
     "share": True,

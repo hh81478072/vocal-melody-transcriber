@@ -180,7 +180,33 @@ def main():
     print("One-Note-Per-Lyric mode pitches:", [midi_to_name(n.pitch) for n in notes_one])
     print("One-Note-Per-Lyric mode lyrics :", [n.lyric for n in notes_one])
 
-    print("\nALL TESTS (INCLUDING ONE-NOTE-PER-LYRIC MODE + MUSICXML) PASSED PERFECTLY!")
+    # Test Vocal Removal / Karaoke stereo mixing, key shift & WAV/FLAC export
+    import soundfile as sf
+    from transcriber_core import mix_instrumental_and_backing, export_audio_file
+
+    with tempfile.TemporaryDirectory() as tmp:
+        t_arr = np.linspace(0, 1.0, 22050, endpoint=False, dtype=np.float32)
+        inst_st = np.stack([0.6 * np.sin(2 * np.pi * 220 * t_arr), 0.6 * np.sin(2 * np.pi * 220 * t_arr)], axis=1)
+        back_st = np.stack([0.5 * np.sin(2 * np.pi * 440 * t_arr), 0.5 * np.sin(2 * np.pi * 440 * t_arr)], axis=1)
+        inst_p = os.path.join(tmp, "inst.wav")
+        back_p = os.path.join(tmp, "back.wav")
+        sf.write(inst_p, inst_st, 22050)
+        sf.write(back_p, back_st, 22050)
+
+        pure_mix, sr_o = mix_instrumental_and_backing(inst_p, backing_path=None, key_shift=0.0)
+        assert sr_o == 22050 and pure_mix.shape == inst_st.shape
+        assert float(np.max(np.abs(pure_mix))) <= 0.98
+
+        kar_mix, sr_k = mix_instrumental_and_backing(inst_p, backing_path=back_p, backing_gain=0.8, key_shift=-2.0)
+        assert sr_k == 22050 and kar_mix.ndim == 2 and kar_mix.shape[1] == 2
+        assert float(np.max(np.abs(kar_mix))) <= 0.98
+
+        wav_out = export_audio_file(pure_mix, sr_o, os.path.join(tmp, "out_pure"), fmt="WAV")
+        flac_out = export_audio_file(kar_mix, sr_k, os.path.join(tmp, "out_kar"), fmt="FLAC")
+        assert wav_out.endswith(".wav") and os.path.getsize(wav_out) > 1000
+        assert flac_out.endswith(".flac") and os.path.getsize(flac_out) > 1000
+
+    print("\nALL TESTS (INCLUDING KARAOKE MIX + KEY SHIFT + EXPORT) PASSED PERFECTLY!")
 
 
 if __name__ == "__main__":
