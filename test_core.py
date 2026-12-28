@@ -206,7 +206,36 @@ def main():
         assert wav_out.endswith(".wav") and os.path.getsize(wav_out) > 1000
         assert flac_out.endswith(".flac") and os.path.getsize(flac_out) > 1000
 
-    print("\nALL TESTS (INCLUDING KARAOKE MIX + KEY SHIFT + EXPORT) PASSED PERFECTLY!")
+    # Test GAME smart audio slicer on a 160-second audio (prevents Web GAME's 1-chunk crash!)
+    from transcriber_core import slice_audio_smart, postprocess_game_notes
+    long_sr = 16000
+    long_audio = np.ones(160 * long_sr, dtype=np.float32) * 0.2
+    # Put clear breath silences at 22s, 45s, 70s, 95s, 120s, 145s
+    for sec in [22, 45, 70, 95, 120, 145]:
+        long_audio[int((sec - 0.1) * long_sr) : int((sec + 0.1) * long_sr)] = 0.0
+    chunks = slice_audio_smart(long_audio, long_sr, max_chunk_sec=28.0, min_chunk_sec=10.0)
+    assert len(chunks) >= 6, f"Expected >=6 chunks for 160s audio, got {len(chunks)}"
+    assert chunks[0][0] == 0 and chunks[-1][1] == len(long_audio)
+    for cs, ce in chunks:
+        assert (ce - cs) / long_sr <= 28.05, f"Chunk too long: {(ce - cs) / long_sr}s"
+    print(f"Smart slicer split 160s audio into {len(chunks)} safe chunks (max {max((e-s)/long_sr for s,e in chunks):.1f}s)")
+
+    # Test GAME raw floating-point note post-processing (+18 cents detuned + extra shout)
+    raw_game = [(s, e, p + 0.18) for p, s, e in expected] + [(4.35, 4.60, 72.18)]
+    g_notes, g_meta = postprocess_game_notes(raw_game, audio, sr, cfg, lyric_tokens=lyric_tokens)
+    assert abs(g_meta["tuning_offset_cents"] - 18.0) < 2.0, f"GAME tuning off: {g_meta['tuning_offset_cents']}"
+    assert [n.pitch for n in g_notes] == expected_pitches
+    assert [n.lyric for n in g_notes] == chars
+    assert g_meta["notes_filtered_outside_lyrics"] == 1
+
+    g_notes_one, g_meta_one = postprocess_game_notes(raw_game, audio, sr, cfg_one, lyric_tokens=tokens_with_unvoiced)
+    assert g_meta_one["one_note_per_lyric_active"] is True
+    assert g_meta_one["skipped_unvoiced_lyrics"] == 1
+    assert [n.pitch for n in g_notes_one] == expected_pitches
+    assert [n.lyric for n in g_notes_one] == chars
+    print("GAME post-processing + one-note-per-lyric mode: OK!")
+
+    print("\nALL TESTS (FCPE + GAME + KARAOKE + LYRICS + MUSICXML) PASSED PERFECTLY!")
 
 
 if __name__ == "__main__":

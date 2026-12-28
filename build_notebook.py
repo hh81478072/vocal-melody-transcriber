@@ -105,8 +105,16 @@ VOCAL_SEP_MODEL = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
 KARAOKE_MODEL = "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt"
 DEREVERB_MODEL = "dereverb_mel_band_roformer_anvuew_sdr_19.1729.ckpt"
 
+GAME_MODEL_URLS = {
+    "large": "https://github.com/openvpi/GAME/releases/download/v1.0.3/GAME-1.0.3-large-onnx.zip",
+    "medium": "https://github.com/openvpi/GAME/releases/download/v1.0.3/GAME-1.0.3-medium-onnx.zip",
+    "small": "https://github.com/openvpi/GAME/releases/download/v1.0.3/GAME-1.0.3-small-onnx.zip",
+}
+
 _FCPE_MODEL = None
 _FCPE_DEVICE = None
+_GAME_SESSIONS = {}         # game_size -> dict(config, encoder, segmenter, estimator, dur2bd, bd2dur, provider)
+_GAME_NOTES_CACHE = {}      # (vocal_path, game_size, lang, steps, seg_thr, est_thr) -> List[(s, e, midi)]
 _WHISPER_ALIGN_MODELS = {}  # model_size -> stable_whisper model
 _SEPARATION_CACHE = {}      # (sha256, do_sep, do_karaoke, do_dereverb) -> (bpm, clean_vocal_wav)
 _LYRICS_CACHE = {}          # (vocal_path, lyrics_hash, whisper_size) -> List[LyricToken]
@@ -355,8 +363,212 @@ def extract_f0_fcpe(
     return np.concatenate(f0_chunks, axis=0)
 
 
+def load_game_onnx_bundle(game_size: str = "large", progress_cb=None):
+    \"\"\"
+    Download (once) and load OpenVPI GAME v1.0.3 ONNX models on CUDA GPU (with safe CPU fallback).
+    \"\"\"
+    size_key = game_size if game_size in GAME_MODEL_URLS else "large"
+    if size_key in _GAME_SESSIONS:
+        return _GAME_SESSIONS[size_key]
+
+    import json as _json
+    import urllib.request
+    import zipfile
+    import onnxruntime as ort
+
+    target_dir = Path(MODEL_DIR) / f"game_v103_{size_key}"
+    cfg_candidates = list(target_dir.rglob("config.json")) if target_dir.exists() else []
+
+    if not cfg_candidates:
+        if progress_cb:
+            progress_cb(0.60, desc=f"首次下載 OpenVPI GAME v1.0.3 ({size_key}) 模型...")
+        target_dir.mkdir(parents=True, exist_ok=True)
+        zip_path = target_dir / f"GAME-1.0.3-{size_key}-onnx.zip"
+        url = GAME_MODEL_URLS[size_key]
+        print(f"⬇️ Downloading GAME v1.0.3 ({size_key}) from {url} ...")
+        urllib.request.urlretrieve(url, str(zip_path))
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            zf.extractall(target_dir)
+        zip_path.unlink(missing_ok=True)
+        cfg_candidates = list(target_dir.rglob("config.json"))
+        if not cfg_candidates:
+            raise RuntimeError(f"GAME ({size_key}) 解壓後找不到 config.json，請檢查網路下載是否完整。")
+
+    model_root = cfg_candidates[0].parent
+    cfg = _json.loads((model_root / "config.json").read_text(encoding="utf-8"))
+
+    sess_opts = ort.SessionOptions()
+    sess_opts.log_severity_level = 3
+
+    avail = ort.get_available_providers()
+    use_cuda = torch.cuda.is_available() and ("CUDAExecutionProvider" in avail)
+    providers = ["CUDAExecutionProvider", "CPUExecutionProvider"] if use_cuda else ["CPUExecutionProvider"]
+
+    def _make_sess(filename: str):
+        p = str(model_root / filename)
+        try:
+            return ort.InferenceSession(p, sess_options=sess_opts, providers=providers)
+        except Exception as e:
+            print(f"⚠️ ONNX CUDA 載入 {filename} 改用 CPU：{e}")
+            return ort.InferenceSession(p, sess_options=sess_opts, providers=["CPUExecutionProvider"])
+
+    bundle = {
+        "config": cfg,
+        "encoder": _make_sess("encoder.onnx"),
+        "segmenter": _make_sess("segmenter.onnx"),
+        "estimator": _make_sess("estimator.onnx"),
+        "dur2bd": _make_sess("dur2bd.onnx"),
+        "bd2dur": _make_sess("bd2dur.onnx"),
+    }
+    bundle["provider"] = bundle["encoder"].get_providers()[0]
+    _GAME_SESSIONS[size_key] = bundle
+    print(f"✅ GAME v1.0.3 ({size_key}) loaded on {bundle['provider']} | languages={cfg.get('languages')}")
+    return bundle
+
+
+def extract_notes_game(
+    clean_vocal_path: str,
+    game_size: str = "large",
+    game_lang: str = "zh",
+    d3pm_steps: int = 8,
+    seg_threshold: float = 0.25,
+    est_threshold: float = 0.25,
+    progress_cb=None,
+):
+    \"\"\"
+    Run OpenVPI GAME v1.0.3 end-to-end singing-to-MIDI inference on safe breath-sliced
+    chunks (<= 28 seconds each) so long songs NEVER run out of memory!
+    Returns (raw_notes_list[(start, end, float_midi)], provider_name, n_chunks).
+    \"\"\"
+    cache_key = (
+        clean_vocal_path,
+        str(game_size),
+        str(game_lang),
+        int(d3pm_steps),
+        round(float(seg_threshold), 3),
+        round(float(est_threshold), 3),
+    )
+    if cache_key in _GAME_NOTES_CACHE:
+        return _GAME_NOTES_CACHE[cache_key]
+
+    bundle = load_game_onnx_bundle(game_size=game_size, progress_cb=progress_cb)
+    cfg = bundle["config"]
+    sr_game = int(cfg.get("samplerate", 44100))
+    use_loop = bool(cfg.get("loop", True))
+    lang_map = cfg.get("languages") or {}
+    lang_id_val = int(lang_map.get(game_lang, 0)) if game_lang != "auto" else 0
+
+    enc_sess = bundle["encoder"]
+    seg_sess = bundle["segmenter"]
+    est_sess = bundle["estimator"]
+    dur2bd_sess = bundle["dur2bd"]
+    bd2dur_sess = bundle["bd2dur"]
+    seg_input_names = {inp.name for inp in seg_sess.get_inputs()}
+
+    audio_full, _ = librosa.load(clean_vocal_path, sr=sr_game, mono=True)
+    audio_full = audio_full.astype(np.float32)
+    chunks = slice_audio_smart(audio_full, sr_game, max_chunk_sec=28.0, min_chunk_sec=10.0)
+
+    raw_notes = []
+    steps = max(1, int(d3pm_steps))
+    thr_seg = np.array(float(seg_threshold), dtype=np.float32)
+    thr_est = np.array(float(est_threshold), dtype=np.float32)
+    rad_val = np.array(2, dtype=np.int64)
+    lang_arr = np.array([lang_id_val], dtype=np.int64)
+
+    for c_idx, (s_samp, e_samp) in enumerate(chunks):
+        if progress_cb:
+            frac = 0.65 + 0.16 * (c_idx / max(1, len(chunks)))
+            progress_cb(frac, desc=f"正在用 GAME ({game_size}) 端到端辨識歌聲（第 {c_idx + 1}/{len(chunks)} 段）...")
+
+        chunk = audio_full[s_samp:e_samp]
+        if len(chunk) < int(0.15 * sr_game):
+            continue
+        # Skip completely silent chunks
+        if float(np.max(np.abs(chunk))) < 1e-4:
+            continue
+
+        offset_sec = s_samp / float(sr_game)
+        chunk_dur = len(chunk) / float(sr_game)
+        waveform = chunk[None, :]
+        dur_arr = np.array([chunk_dur], dtype=np.float32)
+
+        x_seg, x_est, maskT = enc_sess.run(
+            ["x_seg", "x_est", "maskT"],
+            {"waveform": waveform, "duration": dur_arr},
+        )
+        known_durations = np.array([[chunk_dur]], dtype=np.float32)
+        (known_boundaries,) = dur2bd_sess.run(
+            ["boundaries"],
+            {"durations": known_durations, "maskT": maskT},
+        )
+
+        if use_loop and ("t" in seg_input_names) and ("prev_boundaries" in seg_input_names):
+            boundaries = known_boundaries
+            for step_i in range(steps):
+                t_arr = np.array([step_i / float(steps)], dtype=np.float32)
+                seg_in = {
+                    "x_seg": x_seg,
+                    "known_boundaries": known_boundaries,
+                    "prev_boundaries": boundaries,
+                    "t": t_arr,
+                    "maskT": maskT,
+                    "threshold": thr_seg,
+                    "radius": rad_val,
+                }
+                if "language" in seg_input_names:
+                    seg_in["language"] = lang_arr
+                (boundaries,) = seg_sess.run(["boundaries"], seg_in)
+        else:
+            seg_in = {
+                "x_seg": x_seg,
+                "known_boundaries": known_boundaries,
+                "maskT": maskT,
+                "threshold": thr_seg,
+                "radius": rad_val,
+            }
+            if "language" in seg_input_names:
+                seg_in["language"] = lang_arr
+            (boundaries,) = seg_sess.run(["boundaries"], seg_in)
+
+        durations_n, maskN = bd2dur_sess.run(
+            ["durations", "maskN"],
+            {"boundaries": boundaries, "maskT": maskT},
+        )
+        presence, scores = est_sess.run(
+            ["presence", "scores"],
+            {
+                "x_est": x_est,
+                "boundaries": boundaries,
+                "maskT": maskT,
+                "maskN": maskN,
+                "threshold": thr_est,
+            },
+        )
+
+        cursor = 0.0
+        n_count = durations_n.shape[1]
+        for i in range(n_count):
+            if not bool(maskN[0, i]):
+                break
+            d_sec = float(durations_n[0, i])
+            if bool(presence[0, i]) and float(scores[0, i]) > 0.0 and d_sec > 0.01:
+                raw_notes.append((offset_sec + cursor, offset_sec + cursor + d_sec, float(scores[0, i])))
+            cursor += d_sec
+
+    res = (raw_notes, bundle["provider"], len(chunks))
+    _GAME_NOTES_CACHE[cache_key] = res
+    return res
+
+
 def run_vocal_transcription_pipeline(
     audio_path: str,
+    engine: str = "GAME（中日文端到端 AI 模型，推薦）",
+    game_size: str = "large",
+    game_lang: str = "zh",
+    game_steps: int = 8,
+    game_seg_thresh: float = 0.25,
+    game_est_thresh: float = 0.25,
     lyrics_text: str = "",
     whisper_size: str = "small",
     filter_outside_lyrics: bool = True,
@@ -390,7 +602,7 @@ def run_vocal_transcription_pipeline(
     if cache_key in _SEPARATION_CACHE and os.path.exists(_SEPARATION_CACHE[cache_key][1]):
         auto_bpm, clean_vocal_path = _SEPARATION_CACHE[cache_key]
         if progress:
-            progress(0.50, desc="命中主唱分離快取，直接進入對齊與採譜...")
+            progress(0.45, desc="命中主唱分離快取，直接進入對齊與採譜...")
     else:
         if progress:
             progress(0.05, desc="讀取音檔與分析曲速（BPM）...")
@@ -428,22 +640,9 @@ def run_vocal_transcription_pipeline(
             progress_cb=progress,
         )
 
-    # 2. Load separated lead vocal at 16kHz for TorchFCPE
-    if progress:
-        progress(0.70, desc="正在用 FCPE 提取高精度主唱音高曲線...")
+    # 2. Load separated lead vocal at 16kHz (used for RMS energy gating, FCPE, & audio comparison)
     vocal_16k, sr16 = librosa.load(clean_vocal_path, sr=16000, mono=True)
-    f0_hz = extract_f0_fcpe(
-        vocal_16k,
-        sr=sr16,
-        hop_size=160,
-        f0_min=f0_min,
-        f0_max=f0_max,
-        threshold=float(fcpe_threshold),
-    )
 
-    # 3. Musical post-processing: tuning calibration, Viterbi vibrato smoothing, lyric + acoustic onset splitting
-    if progress:
-        progress(0.82, desc="正在進行調音校正、抖音平滑、同音切分與歌詞對應...")
     cfg = TranscriptionConfig(
         hop_sec=0.01,
         f0_min=float(f0_min),
@@ -462,7 +661,39 @@ def run_vocal_transcription_pipeline(
         one_note_per_lyric=bool(one_note_per_lyric),
     )
 
-    notes_raw, meta = f0_to_notes(f0_hz, vocal_16k, sr16, cfg, lyric_tokens=lyric_tokens or None)
+    use_game = str(engine).startswith("GAME")
+    if use_game:
+        raw_game_notes, provider_name, n_chunks = extract_notes_game(
+            clean_vocal_path=clean_vocal_path,
+            game_size=game_size,
+            game_lang=game_lang,
+            d3pm_steps=int(game_steps),
+            seg_threshold=float(game_seg_thresh),
+            est_threshold=float(game_est_thresh),
+            progress_cb=progress,
+        )
+        if progress:
+            progress(0.84, desc="正在對 GAME 辨識結果進行調音校正、歌詞對應與量化...")
+        notes_raw, meta = postprocess_game_notes(
+            raw_game_notes, vocal_16k, sr16, cfg, lyric_tokens=lyric_tokens or None
+        )
+        engine_desc = f"GAME v1.0.3 (`{game_size}` / 語言 `{game_lang}` / `{n_chunks}` 安全分段 / `{provider_name}`)"
+    else:
+        if progress:
+            progress(0.70, desc="正在用 FCPE 提取高精度主唱音高曲線...")
+        f0_hz = extract_f0_fcpe(
+            vocal_16k,
+            sr=sr16,
+            hop_size=160,
+            f0_min=f0_min,
+            f0_max=f0_max,
+            threshold=float(fcpe_threshold),
+        )
+        if progress:
+            progress(0.82, desc="正在進行調音校正、抖音平滑、同音切分與歌詞對應...")
+        notes_raw, meta = f0_to_notes(f0_hz, vocal_16k, sr16, cfg, lyric_tokens=lyric_tokens or None)
+        engine_desc = f"TorchFCPE（有聲門檻 `{fcpe_threshold}` / 抖音平滑 `{vibrato_smoothing}`）"
+
     notes_quant = quantize_notes(notes_raw, bpm=bpm, grid=quantize_grid)
 
     # 4. Export MIDI, MusicXML (with lyrics!), Comparison Audio, Visual Plot & Jianpu preview
@@ -509,13 +740,14 @@ def run_vocal_transcription_pipeline(
 
     summary = (
         f"### ✅ 採譜完成摘要\\n"
+        f"- **採譜引擎**：{engine_desc}\\n"
         f"- **採譜模式**：{mode_desc}\\n"
         f"- **偵測調性**：`{meta['key_name']}`（信心度 {meta['key_confidence']:.2f}）\\n"
         f"- **偵測曲速**：`{bpm:.1f} BPM`（拍號 `{time_signature}`）\\n"
         f"- **調音偏移校正**：`{meta['tuning_offset_cents']:+.1f} cents`（估算 A4 ≈ `{meta['estimated_a4_hz']} Hz`）\\n"
         f"- **共擷取音符**：`{len(notes_raw)}` 個（量化後 `{len(notes_quant)}` 個）\\n"
         f"- **歌詞對齊狀態**：{lyric_status}\\n\\n"
-        f"> 💡 **驗收小技巧**：先聽 **「① 原主唱＋採譜旋律疊加對照」**；可以自由切換「一字一音模式」或調整門檻再按一次（同一首歌已快取分離與歌詞對齊，重跑只需 2～3 秒）！"
+        f"> 💡 **驗收小技巧**：先聽 **「① 原主唱＋採譜旋律疊加對照」**；可以一鍵切換 **GAME / FCPE** 引擎或開關「一字一音」比較效果（同一首歌已快取主唱分離，重跑只要幾秒）！"
     )
 
     if progress:
@@ -720,6 +952,12 @@ import gradio as gr
 
 def ui_transcribe(
     audio_file,
+    engine,
+    game_size,
+    game_lang,
+    game_steps,
+    game_seg_thresh,
+    game_est_thresh,
     lyrics_text,
     whisper_size,
     filter_outside_lyrics,
@@ -744,6 +982,12 @@ def ui_transcribe(
 ):
     return run_vocal_transcription_pipeline(
         audio_path=audio_file,
+        engine=engine,
+        game_size=game_size,
+        game_lang=game_lang,
+        game_steps=game_steps,
+        game_seg_thresh=game_seg_thresh,
+        game_est_thresh=game_est_thresh,
         lyrics_text=lyrics_text,
         whisper_size=whisper_size,
         filter_outside_lyrics=filter_outside_lyrics,
@@ -796,7 +1040,7 @@ if not _theme_in_launch:
 with gr.Blocks(**_blocks_kwargs) as demo:
     gr.Markdown(
         \"\"\"
-        # 🎤 高精度人聲採譜 ＆ 🎵 去除人聲工具
+        # 🎤 高精度人聲採譜（GAME ＋ FCPE 雙引擎）＆ 🎵 去除人聲工具
         上方切換分頁即可使用 **「人聲主旋律採譜」** 或 **「去除人聲（純伴奏 ＆ 卡拉 OK 製作）」**！
         \"\"\"
     )
@@ -808,16 +1052,37 @@ with gr.Blocks(**_blocks_kwargs) as demo:
                 with gr.Column(scale=4):
                     audio_in = gr.Audio(label="1. 上傳歌曲或清唱音檔（MP3 / WAV / FLAC / M4A）", type="filepath")
 
-                    gr.Markdown("### 2. 人聲淨化（解決伴奏、和聲與殘響干擾）")
+                    gr.Markdown("### 2. 選擇採譜 AI 引擎")
+                    engine_in = gr.Radio(
+                        choices=[
+                            "GAME（中日文端到端 AI 模型，推薦）",
+                            "FCPE（傳統高精度音高曲線＋規則切分）",
+                        ],
+                        value="GAME（中日文端到端 AI 模型，推薦）",
+                        label="採譜引擎（GAME 切音與滑音最像人耳聽感，自動安全分段不爆記憶體）",
+                    )
+                    with gr.Row():
+                        game_size_in = gr.Dropdown(
+                            ["large", "medium", "small"],
+                            value="large",
+                            label="GAME 模型大小（large 最準）",
+                        )
+                        game_lang_in = gr.Dropdown(
+                            ["zh", "ja", "en", "auto"],
+                            value="zh",
+                            label="GAME 語言（zh=中文 / ja=日文）",
+                        )
+
+                    gr.Markdown("### 3. 人聲淨化（解決伴奏、和聲與殘響干擾）")
                     do_separate = gr.Checkbox(value=True, label="分離人聲（BS-RoFormer）— 純清唱檔可取消")
                     do_karaoke = gr.Checkbox(value=True, label="去除和聲與背景喊叫，只留主唱（Karaoke 模型｜強烈建議開啟）")
                     do_dereverb = gr.Checkbox(value=True, label="去除殘響／回音（De-Reverb）— 讓收尾音更俐落")
 
-                    gr.Markdown("### 3. 中文歌詞輔助（選填：一字一音、強化同音切分、濾掉喊叫雜音、帶歌詞五線譜）")
+                    gr.Markdown("### 4. 中文歌詞輔助（選填：一字一音、濾掉喊叫雜音、帶歌詞五線譜）")
                     lyrics_in = gr.Textbox(
                         label="貼上中文歌詞（留空代表不使用；支援一般文字或 LRC 歌詞，會自動去除標點與時間標記）",
                         placeholder="例如：\\n一閃一閃亮晶晶\\n滿天都是小星星\\n...",
-                        lines=6,
+                        lines=5,
                     )
                     one_note_per_lyric = gr.Checkbox(
                         value=False,
@@ -834,27 +1099,45 @@ with gr.Blocks(**_blocks_kwargs) as demo:
                             label="自動濾掉非歌詞區的喊叫／間奏雜音",
                         )
 
-                    gr.Markdown("### 4. 音準校正設定")
+                    gr.Markdown("### 5. 音準校正設定")
                     auto_tune = gr.Checkbox(value=True, label="自動校正調音偏移（修正非 A4=440Hz 的歌曲）")
                     soft_scale_snap = gr.Checkbox(
                         value=False,
                         label="溫和調性輔助校正（只微調半音邊界的游移音，保留刻意變化音）",
                     )
-                    fcpe_threshold = gr.Slider(
-                        0.004, 0.08, value=0.01, step=0.002,
-                        label="喊叫／唸白過濾門檻（預設 0.01；若喊叫段常冒出亂音，可調高到 0.02～0.05）",
-                    )
 
-                    with gr.Accordion("⚙️ 進階微調（抖音平滑、切分、BPM 與拍號）", open=False):
+                    with gr.Accordion("⚙️ 進階微調（GAME 門檻、FCPE 參數、BPM 與拍號）", open=False):
+                        gr.Markdown("**GAME 引擎專用參數**")
+                        with gr.Row():
+                            game_seg_thresh = gr.Slider(
+                                0.05, 0.70, value=0.25, step=0.05,
+                                label="GAME 切音門檻（越低切越細，碎音太多調高到 0.35～0.45）",
+                            )
+                            game_est_thresh = gr.Slider(
+                                0.05, 0.70, value=0.25, step=0.05,
+                                label="GAME 喊叫／有聲過濾門檻（喊叫雜音多調高到 0.35～0.50）",
+                            )
+                        game_steps = gr.Slider(
+                            1, 16, value=8, step=1,
+                            label="GAME D3PM 採樣步數（預設 8 步，越高邊界越精細）",
+                        )
+
+                        gr.Markdown("**FCPE 引擎專用參數**")
+                        fcpe_threshold = gr.Slider(
+                            0.004, 0.08, value=0.01, step=0.002,
+                            label="FCPE 喊叫／唸白過濾門檻（預設 0.01；喊叫多可調高到 0.02～0.05）",
+                        )
                         vibrato_smoothing = gr.Slider(
                             1.0, 8.0, value=3.5, step=0.5,
-                            label="抖音平滑強度（越高越不易因抖音跳音；快速轉音多的歌可調低至 2.0～2.5）",
+                            label="FCPE 抖音平滑強度（越高越不易因抖音跳音）",
                         )
-                        split_repeated_notes = gr.Checkbox(value=True, label="啟用同音重複切分（切開同一個音連唱多字）")
+                        split_repeated_notes = gr.Checkbox(value=True, label="FCPE 啟用同音重複切分")
                         onset_sensitivity = gr.Slider(
                             0.1, 0.95, value=0.55, step=0.05,
-                            label="同音切分靈敏度（越高切得越細；覺得碎音太多就調低）",
+                            label="FCPE 同音切分靈敏度",
                         )
+
+                        gr.Markdown("**通用音域、能量門檻與節拍設定**")
                         energy_gate_db = gr.Slider(
                             -55, -20, value=-38, step=1,
                             label="靜音／氣音過濾門檻 (dB)（覺得漏抓小聲尾音就往左調，雜訊多就往右調）",
@@ -898,6 +1181,12 @@ with gr.Blocks(**_blocks_kwargs) as demo:
                 fn=ui_transcribe,
                 inputs=[
                     audio_in,
+                    engine_in,
+                    game_size_in,
+                    game_lang_in,
+                    game_steps,
+                    game_seg_thresh,
+                    game_est_thresh,
                     lyrics_in,
                     whisper_size,
                     filter_outside_lyrics,

@@ -1173,3 +1173,257 @@ def export_audio_file(
 
     return wav_path
 
+
+# ==============================================================================
+# GAME (OpenVPI Generative Adaptive MIDI Extractor) 安全分段與後處理模組
+# ==============================================================================
+
+
+def slice_audio_smart(
+    audio: np.ndarray,
+    sr: int,
+    max_chunk_sec: float = 28.0,
+    min_chunk_sec: float = 10.0,
+) -> List[Tuple[int, int]]:
+    """
+    Slice long audio into safe chunks (<= max_chunk_sec) by picking the quietest
+    RMS breath/silence valley inside [min_chunk_sec, max_chunk_sec].
+    Prevents memory overflow on long continuous vocal tracks.
+    Returns list of (start_sample, end_sample).
+    """
+    n_samples = len(audio)
+    max_s = int(round(max_chunk_sec * sr))
+    min_s = int(round(min_chunk_sec * sr))
+    pref_s = int(round(max(min_chunk_sec, max_chunk_sec * 0.6) * sr))
+
+    if n_samples <= max_s:
+        return [(0, n_samples)]
+
+    # Compute 20ms hop RMS envelope for finding breath/silence valleys
+    hop = max(1, int(round(0.02 * sr)))
+    rms = librosa.feature.rms(y=audio, frame_length=hop * 4, hop_length=hop, center=True)[0]
+    rms_smooth = median_filter(rms, size=5, mode="nearest")
+
+    chunks: List[Tuple[int, int]] = []
+    cur = 0
+    while cur < n_samples:
+        if (n_samples - cur) <= max_s:
+            chunks.append((cur, n_samples))
+            break
+
+        # Prefer cutting in [cur + pref_s, cur + max_s] for balanced chunk sizes
+        search_lo = min(n_samples - 1, cur + pref_s)
+        search_hi = min(n_samples, cur + max_s)
+        f_lo = max(0, search_lo // hop)
+        f_hi = min(len(rms_smooth), max(f_lo + 1, search_hi // hop))
+
+        best_f = f_lo + int(np.argmin(rms_smooth[f_lo:f_hi]))
+        cut = min(n_samples, max(cur + min_s, best_f * hop))
+        chunks.append((cur, cut))
+        cur = cut
+
+    return chunks
+
+
+def estimate_tuning_offset_from_notes(raw_notes: List[Tuple[float, float, float]]) -> float:
+    """
+    Estimate global tuning offset (in semitones, [-0.45, +0.45]) from GAME's
+    duration-weighted floating-point MIDI predictions.
+    """
+    if len(raw_notes) < 3:
+        return 0.0
+    sin_sum = 0.0
+    cos_sum = 0.0
+    for s, e, midi_val in raw_notes:
+        dur = max(0.02, float(e - s))
+        frac = float(midi_val) - round(float(midi_val))
+        ang = frac * (2.0 * np.pi)
+        sin_sum += dur * math.sin(ang)
+        cos_sum += dur * math.cos(ang)
+    if abs(sin_sum) < 1e-9 and abs(cos_sum) < 1e-9:
+        return 0.0
+    offset = math.atan2(sin_sum, cos_sum) / (2.0 * np.pi)
+    return float(np.clip(offset, -0.45, 0.45))
+
+
+def postprocess_game_notes(
+    raw_game_notes: List[Tuple[float, float, float]],
+    vocal_audio: np.ndarray,
+    sr: int,
+    config: TranscriptionConfig,
+    lyric_tokens: Optional[List[LyricToken]] = None,
+) -> Tuple[List[NoteEvent], dict]:
+    """
+    Apply our musical post-processing pipeline to GAME's raw (start, end, float_midi) predictions:
+    1. Vocal range & RMS energy gate
+    2. Global Auto-Tuning calibration (cents)
+    3. Optional One-Note-Per-Lyric mode OR standard lyric filtering & attachment
+    4. Key detection & optional Soft Scale Snap
+    5. Synthesize frame-level pitch curve for visualization compatibility
+    """
+    hop = config.hop_sec
+    total_dur = len(vocal_audio) / float(sr) if sr > 0 else max((e for _, e, _ in raw_game_notes), default=1.0)
+    n_frames = max(1, int(math.ceil(total_dur / hop)) + 1)
+    rms_db = compute_frame_rms_db(vocal_audio, sr, n_frames, hop)
+
+    midi_min = 69.0 + 12.0 * math.log2(max(20.0, config.f0_min) / 440.0)
+    midi_max = 69.0 + 12.0 * math.log2(max(config.f0_min + 10.0, config.f0_max) / 440.0)
+
+    # 1. Range + duration + energy gate filtering
+    valid_raw: List[Tuple[float, float, float, float]] = []  # (start, end, float_midi, mean_rms_db)
+    for s, e, m_val in raw_game_notes:
+        if m_val < midi_min or m_val > midi_max:
+            continue
+        if (e - s) < max(0.03, config.min_note_dur * 0.75):
+            continue
+        sf_i = max(0, min(n_frames - 1, int(round(s / hop))))
+        ef_i = max(sf_i + 1, min(n_frames, int(round(e / hop))))
+        seg_rms = float(np.mean(rms_db[sf_i:ef_i]))
+        if seg_rms < config.energy_gate_db:
+            continue
+        valid_raw.append((float(s), float(e), float(m_val), seg_rms))
+
+    # 2. Auto tuning calibration on GAME's floating-point semitones
+    tuning_offset = 0.0
+    if config.auto_tune and valid_raw:
+        tuning_offset = estimate_tuning_offset_from_notes([(s, e, m) for s, e, m, _ in valid_raw])
+
+    calibrated = [(s, e, m - tuning_offset, r_db) for s, e, m, r_db in valid_raw]
+
+    # Build frame-level curve for pitch comparison plot
+    cleaned_curve = np.full(n_frames, np.nan, dtype=np.float64)
+    decoded_curve = np.full(n_frames, -1, dtype=np.int32)
+    for s, e, m_cal, _ in calibrated:
+        sf_i = max(0, min(n_frames - 1, int(round(s / hop))))
+        ef_i = max(sf_i + 1, min(n_frames, int(round(e / hop))))
+        cleaned_curve[sf_i:ef_i] = m_cal
+
+    filtered_by_lyrics = 0
+    skipped_unvoiced_lyrics = 0
+    notes: List[NoteEvent] = []
+
+    # 3A. Strict One-Character-One-Note mode using GAME's floating-point note predictions
+    if config.one_note_per_lyric and lyric_tokens:
+        drift_sec = 0.06
+        for tok in lyric_tokens:
+            overlaps = []
+            for s, e, m_cal, r_db in calibrated:
+                ov = min(e, tok.end) - max(s, tok.start)
+                if ov > 0.01:
+                    overlaps.append((ov, s, e, m_cal, r_db))
+            if not overlaps:
+                # Small ±60ms alignment drift rescue
+                for s, e, m_cal, r_db in calibrated:
+                    ov = min(e, tok.end + drift_sec) - max(s, tok.start - drift_sec)
+                    if ov > 0.01:
+                        overlaps.append((ov, s, e, m_cal, r_db))
+            if not overlaps:
+                skipped_unvoiced_lyrics += 1
+                continue
+
+            # Pick duration-weighted median pitch among overlapping GAME notes
+            overlaps.sort(key=lambda x: x[3])
+            total_w = sum(x[0] for x in overlaps)
+            acc = 0.0
+            raw_med = overlaps[0][3]
+            for w, _, _, m_cal, _ in overlaps:
+                acc += w
+                if acc >= 0.5 * total_w:
+                    raw_med = m_cal
+                    break
+            pitch = int(round(raw_med))
+            mean_rms = float(np.mean([x[4] for x in overlaps]))
+            vel = int(np.clip(55 + (mean_rms + 40.0) * (60.0 / 40.0), 45, 118))
+
+            n_s = round(max(0.0, tok.start), 4)
+            n_e = round(max(n_s + 0.05, tok.end), 4)
+            if notes and n_s < notes[-1].end:
+                if n_s - notes[-1].start >= 0.05:
+                    notes[-1].end = n_s
+                else:
+                    n_s = notes[-1].end
+                    n_e = max(n_e, round(n_s + 0.05, 4))
+
+            sf_i = max(0, min(n_frames - 1, int(round(n_s / hop))))
+            ef_i = max(sf_i + 1, min(n_frames, int(round(n_e / hop))))
+            decoded_curve[sf_i:ef_i] = pitch
+            notes.append(
+                NoteEvent(
+                    pitch=pitch,
+                    start=n_s,
+                    end=n_e,
+                    velocity=vel,
+                    raw_median_midi=raw_med,
+                    lyric=tok.text,
+                )
+            )
+    else:
+        # 3B. Standard GAME note output + optional lyric filtering & attachment
+        for s, e, m_cal, r_db in calibrated:
+            if (e - s) < config.min_note_dur:
+                continue
+            pitch = int(round(m_cal))
+            vel = int(np.clip(55 + (r_db + 40.0) * (60.0 / 40.0), 45, 118))
+            n_s = round(max(0.0, s), 4)
+            n_e = round(max(n_s + 0.03, e), 4)
+            if notes and n_s < notes[-1].end:
+                notes[-1].end = n_s
+            notes.append(
+                NoteEvent(
+                    pitch=pitch,
+                    start=n_s,
+                    end=n_e,
+                    velocity=vel,
+                    raw_median_midi=m_cal,
+                )
+            )
+
+        if lyric_tokens:
+            if config.filter_outside_lyrics:
+                pad = max(0.05, float(config.lyric_pad_sec))
+                spans = sorted((max(0.0, tok.start - pad), tok.end + pad) for tok in lyric_tokens)
+                merged_spans: List[Tuple[float, float]] = []
+                for s, e in spans:
+                    if merged_spans and s <= merged_spans[-1][1]:
+                        merged_spans[-1] = (merged_spans[-1][0], max(merged_spans[-1][1], e))
+                    else:
+                        merged_spans.append((s, e))
+
+                kept = []
+                for n in notes:
+                    mid = 0.5 * (n.start + n.end)
+                    if any(s <= mid <= e for s, e in merged_spans):
+                        kept.append(n)
+                    else:
+                        filtered_by_lyrics += 1
+                notes = kept
+
+            _attach_lyrics_to_notes(notes, lyric_tokens)
+
+        for n in notes:
+            sf_i = max(0, min(n_frames - 1, int(round(n.start / hop))))
+            ef_i = max(sf_i + 1, min(n_frames, int(round(n.end / hop))))
+            decoded_curve[sf_i:ef_i] = n.pitch
+
+    # 4. Detect Key & Optional Soft Scale Snap
+    tonic, mode, key_corr = detect_key(notes)
+    if config.soft_scale_snap and notes:
+        notes = apply_soft_scale_snap(notes, tonic, mode)
+
+    meta = {
+        "tuning_offset_cents": round(tuning_offset * 100.0, 1),
+        "estimated_a4_hz": round(440.0 * (2.0 ** (tuning_offset / 12.0)), 1),
+        "key_tonic": tonic,
+        "key_mode": mode,
+        "key_name": f"{NOTE_NAMES_SHARP[tonic]} {'Major (大調)' if mode == 'major' else 'Minor (小調)'}",
+        "key_confidence": round(key_corr, 3),
+        "cleaned_midi_curve": cleaned_curve,
+        "decoded_midi_curve": decoded_curve,
+        "note_count": len(notes),
+        "lyric_tokens_aligned": len(lyric_tokens) if lyric_tokens else 0,
+        "notes_filtered_outside_lyrics": filtered_by_lyrics,
+        "skipped_unvoiced_lyrics": skipped_unvoiced_lyrics,
+        "one_note_per_lyric_active": bool(config.one_note_per_lyric and lyric_tokens),
+    }
+    return notes, meta
+
